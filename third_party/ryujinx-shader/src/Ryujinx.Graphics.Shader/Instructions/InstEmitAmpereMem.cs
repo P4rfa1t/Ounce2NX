@@ -65,6 +65,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0xb97, InstName.Suld, ASurface, N);
             x(0xb99, InstName.Suld, ASurface, N);
             x(0xb9b, InstName.Sust, ASurface, N, writesRd: false);
+            x(0xf9b, InstName.Sust, ASurface, N, writesRd: false);
             x(0xb9d, InstName.Sust, ASurface, N, writesRd: false);
             x(0x593, InstName.Suatom, ASuatom, N);
             x(0x595, InstName.Suatom, ASuatomCas, N);
@@ -728,7 +729,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // read from c[3][0] (45389d82b79dbf0c +0x1850: MOV R12, c[3][0]; MOV R20, R12; SUATOM R12, [R12], R24, R20); 5 shaders stopped at the opcode.
         private static (int Handle, int CbufSlot, bool Bindless) ASurfaceHandle(EmitterContext context, AmpereOp x)
         {
-            if (x.Opcode is 0x394 or 0x396 or 0x3a0 or 0x998 or 0x99a or 0x99c or 0x99e)
+            if (x.Opcode is 0x394 or 0x396 or 0x3a0 or 0x998 or 0x99a or 0x99c or 0x99e or 0xf9b)
             {
                 return (0, TextureOperation.DefaultCbufSlot, true);
             }
@@ -752,7 +753,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             (int handle, int cbufSlot, bool bindless) = ASurfaceHandle(context, x);
-            bool formatted = x.Opcode is 0xb97 or 0xb9b or 0x998 or 0x99c;
+            bool formatted = x.Opcode is 0xb97 or 0xb9b or 0xf9b or 0x998 or 0x99c;
             SuDim dim = (SuDim)x.Bits(61, 64);
             SuSize size = formatted ? 0 : (SuSize)x.Bits(73, 76);
             SuRgba mask = formatted ? (SuRgba)x.Bits(72, 76) : 0;
@@ -763,7 +764,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else
             {
-                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, x.Rc, formatted, false, bindless, cbufSlot);
+                // SUST.P with a uniform handle, like TEX 0xf60. In Persona 3 Reload, R2UR sets UR6 before
+                // each run of stores. Apart from bit 91 and the handle, the controls match 0x99c.
+                // Accept only those controls until other cache and boundary modes are known.
+                bool uniform = x.Opcode == 0xf9b;
+                if (uniform && (x.Rd != 0 || x.Bits(46, 61) != 0 || (x.Field(64, 105) & ~0xf00UL) != 0x08100000))
+                {
+                    throw AFail(context, "SUST.P uniform handle controls");
+                }
+
+                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb,
+                    uniform ? x.Bits(40, 46) : x.Rc, formatted, false, bindless, cbufSlot,
+                    uniform ? RegisterType.Uniform : RegisterType.Gpr);
             }
         }
 

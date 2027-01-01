@@ -3612,7 +3612,7 @@ index 5dcbf3c..9c2f614 100644
     "FACE",
     "POINT_SIZE",
 diff --git a/mesa-imported/codegen/nv50_ir_ra.cpp b/mesa-imported/codegen/nv50_ir_ra.cpp
-index 6df2664..ecd1310 100644
+index 6df2664..a2d97ba 100644
 --- a/mesa-imported/codegen/nv50_ir_ra.cpp
 +++ b/mesa-imported/codegen/nv50_ir_ra.cpp
 @@ -20,8 +20,10 @@
@@ -3807,7 +3807,7 @@ index 6df2664..ecd1310 100644
 
     inline void insertOrderedTail(std::list<RIG_Node *>&, RIG_Node *);
     void checkList(std::list<RIG_Node *>&);
-@@ -801,6 +889,11 @@ private:
+@@ -801,13 +889,23 @@ private:
     Function *func;
     Program *prog;
 
@@ -3819,7 +3819,21 @@ index 6df2664..ecd1310 100644
     struct RelDegree {
        uint8_t data[17][17];
 
-@@ -846,10 +939,8 @@ GCRA::printNodeInfo() const
+       RelDegree() {
+          for (int i = 1; i <= 16; ++i)
+-            for (int j = 1; j <= 16; ++j)
+-               data[i][j] = j * ((i + j - 1) / j);
++            for (int j = 1; j <= 16; ++j) {
++               // Ounce2NX change: findFreeRange searches four-register slots
++               // for triples too. Counting triples as packed can leave even
++               // an unspillable MERGE or SPLIT without an aligned slot.
++               const int stride = j == 3 ? 4 : j;
++               data[i][j] = stride * ((i + stride - 1) / stride);
++            }
+       }
+
+       const uint8_t* operator[](std::size_t i) const {
+@@ -846,10 +944,8 @@ GCRA::printNodeInfo() const
             nodes[i].weight,
             nodes[i].degree, nodes[i].degreeLimit);
 
@@ -3832,7 +3846,7 @@ index 6df2664..ecd1310 100644
        INFO("\n");
     }
  }
-@@ -1146,15 +1237,6 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
+@@ -1146,15 +1242,6 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
     return true;
  }
 
@@ -3848,7 +3862,7 @@ index 6df2664..ecd1310 100644
  void
  GCRA::RIG_Node::addRegPreference(RIG_Node *node)
  {
-@@ -1163,12 +1245,61 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
+@@ -1163,12 +1250,61 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
 
  GCRA::GCRA(Function *fn, SpillCodeInserter& spill) :
     func(fn),
@@ -3910,7 +3924,7 @@ index 6df2664..ecd1310 100644
  GCRA::~GCRA()
  {
     if (nodes)
-@@ -1209,7 +1340,9 @@ GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
+@@ -1209,7 +1345,9 @@ GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
  void
  GCRA::buildRIG(ArrayList& insns)
  {
@@ -3921,7 +3935,7 @@ index 6df2664..ecd1310 100644
 
     for (std::deque<ValueDef>::iterator it = func->ins.begin();
          it != func->ins.end(); ++it)
-@@ -1223,29 +1356,72 @@ GCRA::buildRIG(ArrayList& insns)
+@@ -1223,29 +1361,72 @@ GCRA::buildRIG(ArrayList& insns)
     }
     checkList(values);
 
@@ -4011,7 +4025,7 @@ index 6df2664..ecd1310 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        RIG_Node *const n = &nodes[i];
        if (!nodes[i].colors || nodes[i].livei.isEmpty())
-@@ -1257,7 +1433,23 @@ GCRA::calculateSpillWeights()
+@@ -1257,7 +1438,23 @@ GCRA::calculateSpillWeights()
        }
        LValue *val = nodes[i].getValue();
 
@@ -4036,7 +4050,7 @@ index 6df2664..ecd1310 100644
           int rc = 0;
           for (Value::DefIterator it = val->defs.begin();
                it != val->defs.end();
-@@ -1281,46 +1473,45 @@ GCRA::calculateSpillWeights()
+@@ -1281,46 +1478,45 @@ GCRA::calculateSpillWeights()
        printNodeInfo();
  }
 
@@ -4107,7 +4121,7 @@ index 6df2664..ecd1310 100644
     for (;;) {
        if (!DLLIST_EMPTY(&lo[0])) {
           do {
-@@ -1333,12 +1524,12 @@ GCRA::simplify()
+@@ -1333,12 +1529,12 @@ GCRA::simplify()
        if (!DLLIST_EMPTY(&hi)) {
           RIG_Node *best = hi.next;
           unsigned bestMaxReg = best->maxReg;
@@ -4122,7 +4136,7 @@ index 6df2664..ecd1310 100644
              if (score < bestScore || it->maxReg > bestMaxReg) {
                 best = it;
                 bestScore = score;
-@@ -1346,8 +1537,30 @@ GCRA::simplify()
+@@ -1346,8 +1542,30 @@ GCRA::simplify()
              }
           }
           if (isinf(bestScore)) {
@@ -4155,7 +4169,7 @@ index 6df2664..ecd1310 100644
           }
           simplifyNode(best);
        } else {
-@@ -1356,19 +1569,39 @@ GCRA::simplify()
+@@ -1356,19 +1574,39 @@ GCRA::simplify()
     }
  }
 
@@ -4200,7 +4214,7 @@ index 6df2664..ecd1310 100644
        // NOTE: this only works for >aligned< register tuples !
        for (Value::DefCIterator D = vA->defs.begin(); D != vA->defs.end(); ++D) {
        for (Value::DefCIterator d = vB->defs.begin(); d != vB->defs.end(); ++d) {
-@@ -1400,19 +1633,251 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
+@@ -1400,19 +1638,251 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
              regs.occupyMask(node->f, intf->reg & ~7, mask);
        }
        }
@@ -4457,7 +4471,7 @@ index 6df2664..ecd1310 100644
     while (!stack.empty()) {
        RIG_Node *node = &nodes[stack.top()];
        stack.pop();
-@@ -1422,10 +1887,7 @@ GCRA::selectRegisters()
+@@ -1422,10 +1892,7 @@ GCRA::selectRegisters()
        INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nNODE[%%%i, %u colors]\n",
                 node->getValue()->id, node->colors);
 
@@ -4469,7 +4483,7 @@ index 6df2664..ecd1310 100644
 
        if (!node->prefRegs.empty()) {
           for (std::list<RIG_Node *>::const_iterator it = node->prefRegs.begin();
-@@ -1433,7 +1895,7 @@ GCRA::selectRegisters()
+@@ -1433,7 +1900,7 @@ GCRA::selectRegisters()
                ++it) {
              if ((*it)->reg >= 0 &&
                  regs.testOccupy(node->f, (*it)->reg, node->colors)) {
@@ -4478,7 +4492,7 @@ index 6df2664..ecd1310 100644
                 break;
              }
           }
-@@ -1443,9 +1905,12 @@ GCRA::selectRegisters()
+@@ -1443,9 +1910,12 @@ GCRA::selectRegisters()
        LValue *lval = node->getValue();
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
           regs.print(node->f);
@@ -4492,7 +4506,7 @@ index 6df2664..ecd1310 100644
           lval->compMask = node->getCompMask();
        } else {
           INFO_DBG(prog->dbgFlags, REG_ALLOC, "must spill: %%%i (size %u)\n",
-@@ -1458,6 +1923,8 @@ GCRA::selectRegisters()
+@@ -1458,6 +1928,8 @@ GCRA::selectRegisters()
     }
     if (!mustSpill.empty())
        return false;
@@ -4501,7 +4515,7 @@ index 6df2664..ecd1310 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        LValue *lval = nodes[i].getValue();
        if (nodes[i].reg >= 0 && nodes[i].colors > 0)
-@@ -1479,6 +1946,9 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1479,6 +1951,9 @@ GCRA::allocateRegisters(ArrayList& insns)
     nodes = new RIG_Node[nodeCount];
     if (!nodes)
        return false;
@@ -4511,7 +4525,7 @@ index 6df2664..ecd1310 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        LValue *lval = reinterpret_cast<LValue *>(func->allLValues.get(i));
        if (lval) {
-@@ -1534,6 +2004,25 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1534,6 +2009,25 @@ GCRA::allocateRegisters(ArrayList& insns)
        goto out;
 
     ret = selectRegisters();
@@ -4537,7 +4551,7 @@ index 6df2664..ecd1310 100644
     if (!ret) {
        INFO_DBG(prog->dbgFlags, REG_ALLOC,
                 "selectRegisters failed, inserting spill code ...\n");
-@@ -1567,13 +2056,25 @@ GCRA::cleanup(const bool success)
+@@ -1567,13 +2061,25 @@ GCRA::cleanup(const bool success)
        if (lval->join == lval)
           continue;
 
@@ -4568,7 +4582,7 @@ index 6df2664..ecd1310 100644
        }
     }
 
-@@ -1584,6 +2085,7 @@ GCRA::cleanup(const bool success)
+@@ -1584,6 +2090,7 @@ GCRA::cleanup(const bool success)
 
     delete[] nodes;
     nodes = NULL;
@@ -4576,7 +4590,7 @@ index 6df2664..ecd1310 100644
     hi.next = hi.prev = &hi;
     lo[0].next = lo[0].prev = &lo[0];
     lo[1].next = lo[1].prev = &lo[1];
-@@ -1593,6 +2095,38 @@ Symbol *
+@@ -1593,6 +2100,38 @@ Symbol *
  SpillCodeInserter::assignSlot(const Interval &livei, const unsigned int size)
  {
     SpillSlot slot;
@@ -4615,7 +4629,7 @@ index 6df2664..ecd1310 100644
     int32_t offsetBase = stackSize;
     int32_t offset;
     std::list<SpillSlot>::iterator pos = slots.end(), it = slots.begin();
-@@ -1757,6 +2291,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
+@@ -1757,6 +2296,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
  bool
  SpillCodeInserter::run(const std::list<ValuePair>& lst)
  {
@@ -4633,7 +4647,7 @@ index 6df2664..ecd1310 100644
     for (std::list<ValuePair>::const_iterator it = lst.begin(); it != lst.end();
          ++it) {
        LValue *lval = it->first->asLValue();
-@@ -1815,8 +2360,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
+@@ -1815,8 +2365,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
        }
 
        for (unordered_set<Instruction *>::const_iterator it = to_del.begin();
@@ -4666,7 +4680,7 @@ index 6df2664..ecd1310 100644
     }
 
     // TODO: We're not trying to reuse old slots in a potential next iteration.
-@@ -1841,6 +2408,176 @@ RegAlloc::exec()
+@@ -1841,6 +2413,176 @@ RegAlloc::exec()
     return true;
  }
 
@@ -4843,7 +4857,7 @@ index 6df2664..ecd1310 100644
  bool
  RegAlloc::execFunc()
  {
-@@ -1854,6 +2591,11 @@ RegAlloc::execFunc()
+@@ -1854,6 +2596,11 @@ RegAlloc::execFunc()
 
     unsigned int i, retries;
     bool ret;
@@ -4855,7 +4869,7 @@ index 6df2664..ecd1310 100644
 
     if (!func->ins.empty()) {
        // Insert a nop at the entry so inputs only used by the first instruction
-@@ -1862,6 +2604,7 @@ RegAlloc::execFunc()
+@@ -1862,6 +2609,7 @@ RegAlloc::execFunc()
        BasicBlock::get(func->cfg.getRoot())->insertHead(nop);
     }
 
@@ -4863,7 +4877,7 @@ index 6df2664..ecd1310 100644
     ret = insertConstr.exec(func);
     if (!ret)
        goto out;
-@@ -1875,7 +2618,10 @@ RegAlloc::execFunc()
+@@ -1875,7 +2623,10 @@ RegAlloc::execFunc()
        goto out;
 
     // TODO: need to fix up spill slot usage ranges to support > 1 retry
@@ -4875,7 +4889,7 @@ index 6df2664..ecd1310 100644
        if (retries && (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC))
           INFO("Retry: %i\n", retries);
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
-@@ -1901,6 +2647,10 @@ RegAlloc::execFunc()
+@@ -1901,6 +2652,10 @@ RegAlloc::execFunc()
        ret = gcra.allocateRegisters(insns);
        if (ret)
           break; // success
@@ -4886,7 +4900,7 @@ index 6df2664..ecd1310 100644
     }
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "RegAlloc done: %i\n", ret);
 
-@@ -1962,6 +2712,7 @@ bool
+@@ -1962,6 +2717,7 @@ bool
  RegAlloc::InsertConstraintsPass::exec(Function *ir)
  {
     constrList.clear();
@@ -4894,7 +4908,7 @@ index 6df2664..ecd1310 100644
 
     bool ret = run(ir, true, true);
     if (ret)
-@@ -2105,6 +2856,26 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
+@@ -2105,6 +2861,26 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
     constrList.push_back(split);
  }
 
@@ -4921,7 +4935,7 @@ index 6df2664..ecd1310 100644
  void
  RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
                                                const int a, const int b)
-@@ -2116,6 +2887,39 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2116,6 +2892,39 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
        size += insn->getSrc(s)->reg.size;
     if (!size)
        return;
@@ -4961,7 +4975,7 @@ index 6df2664..ecd1310 100644
     LValue *lval = new_LValue(func, FILE_GPR);
     lval->reg.size = size;
 
-@@ -2134,6 +2938,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2134,6 +2943,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
     insn->putExtraSources(0, save);
 
     constrList.push_back(merge);

@@ -3,9 +3,12 @@ For inline textures run with SOURCE.utoc --out DIR --bgra-prefix DIR/
 --bgra-min-mib 4 --portrait-prefix DIR/ --verify. Portraits require Pillow 13.
 Omit --drop and --map-prefix to leave streamed textures and BuiltData intact.
 For a companion patch add --patch-suffix _998_P --exclude-utoc PREVIOUS.utoc.
-Use --verify alone with a generated UTOC for offline validation.
+Use --verify alone with a generated v8 UTOC for offline validation.
+For reviewed sRGB Texture2D assets use --single-mip PATH --dry-run --verify.
+UE4.27 v3 requires --linear-ue4 and produces a full replacement pair.
 """
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 import os
 import shutil
@@ -225,7 +228,7 @@ class Texture:
             w, y = max(1, w//2), max(1, y//2)
         check(cursor == len(bulk) and d[p:] == bytes(12)+word(0x9e2a83c1), "texture tail")
 
-    def trim(self, d, bulk):
+    def trim(self, d, bulk, *, single=None):
         h, table, p = self.header, self.table, self.first
         w, y = self.width//2, self.height//2
         head = bytearray(d[:h])
@@ -252,7 +255,9 @@ class Texture:
             bulk = bulk[self.sizes[0]:]
         else:
             check(self.count == 1, "expected inline single mip")
-            if self.fmt == BC3:
+            if single is not None:
+                w, y, tiled = single
+            elif self.fmt == BC3:
                 w, y = self.width//4, self.height//4
                 tiled = bc3_quarter(d[p+4:-28], self.width, self.height)
             else:
@@ -354,6 +359,125 @@ def bc3_quarter(data, width, height):
         small.paste(fill, mask=mask)
         encoded.extend(encode_bc3(small))
     return layout(encoded, width//4, height//16, encode=True)
+
+
+# Script import ID for /Script/Engine.Texture2D in the v8 export map.
+TEXTURE2D = 0x5b93bca796d1fa6f
+PROTECTED = {
+    "font": r"font|glyph|typeface|sdf",
+    "lut": r"lut|lookup|colorgrad|palette",
+    "normal": r"normal|bc5|(?:^|[/_.-])(?:n|nm|nrm)\d*(?:$|[/_.-])",
+    "atlas-ui": r"atlas|sprite|sheet|widget|slate|icon|hud|menu|portrait|bustup|(?:^|[/_.-])ui",
+    "non-2d": r"cube|array|volume|3d|rendertarget|virtualtexture",
+    "mask-id": r"mask|alpha|opacity|cutout|stencil|materialid|objectid|idmap|segmentation"
+               r"|(?:^|[/_.-])(?:m|id|a|orm|rma|ao)\d*(?:$|[/_.-])",
+    "data": r"roughness|metallic|occlusion|heightmap|depth|flowmap|lightmap|shadowmap|builtdata",
+}
+
+
+def single_size(fmt, width, height, cap):
+    check(fmt in (BGRA, BC3), "unsupported pixel format")
+    check(1 <= cap <= 8192, "invalid-size-cap")
+    check(all(0 < n <= 8192 and not n & (n-1) for n in (width, height)), "npot-or-range")
+    check(max(width, height) < 4 * min(width, height), "long-strip")
+    check(max(width, height) > cap, "within-cap")
+    factor = 2
+    while max(width, height) // factor > cap:
+        factor *= 2
+    w, h = width // factor, height // factor
+    check(min(w, h) >= (4 if fmt == BC3 else 1), "partial-block")
+    return w, h
+
+
+def linear_reduce(image, factor):
+    """Box-filter straight sRGB in premultiplied linear light, then unpremultiply."""
+    from PIL import Image, ImageMath
+    lut = [v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4
+           for v in (i/255 for i in range(256))]
+    alpha = image.getchannel("A").convert("F")
+    weights = alpha.reduce(factor)
+    denom = weights.point(lambda x: x + 1e-8)
+
+    def srgb(v):
+        x = v["color"] / v["weight"]
+        return (x <= .0031308)*x*12.92 + (x > .0031308)*(x**(1/2.4)*1.055 - .055)
+
+    channels = []
+    for c in "RGB":
+        channel = image.getchannel(c).point(lut, "F")
+        product = ImageMath.lambda_eval(lambda v: v["x"] * v["a"], x=channel, a=alpha)
+        color = ImageMath.lambda_eval(srgb, color=product.reduce(factor), weight=denom)
+        channels.append(color.point(lambda x: x * 255 + .5).convert("L"))
+    return Image.merge("RGBA", (*channels, weights.point(lambda x: x + .5).convert("L")))
+
+
+def decode_color(fmt, raw, w, h):
+    from PIL import Image
+    codec = ("bcn", 3) if fmt == BC3 else ("raw", "BGRA")
+    return Image.frombytes("RGBA", (w, h), bytes(raw), *codec)
+
+
+def resample_color(fmt, raw, width, height, w, h, verify_pixels):
+    """Process whole rows of output blocks to bound float plane memory."""
+    stride = width * (1 if fmt == BC3 else 4)
+    check(len(raw) == stride * height, "non-tight-payload")
+    factor = width // w
+    band = max(256, 4*factor)
+    result = bytearray()
+    alpha = Counter()
+    for y in range(0, height, band):
+        rows = min(band, height-y)
+        src = decode_color(fmt, raw[y*stride:(y+rows)*stride], width, rows)
+        hist = src.getchannel("A").histogram()
+        alpha.update(zero=hist[0], partial=sum(hist[1:255]))
+        small = linear_reduce(src, factor)
+        if fmt == BC3:
+            # Transparent black should not bias RGB565 endpoint selection.
+            from PIL import Image
+            fill = small.reduce(4).resize(small.size, Image.Resampling.NEAREST)
+            fill.putalpha(0)
+            small.paste(fill, mask=small.getchannel("A").point([255] + [0]*255))
+            encoded = encode_bc3(small)
+        else:
+            encoded = small.tobytes("raw", "BGRA")
+        if verify_pixels:
+            from PIL import ImageChops
+            decoded = decode_color(fmt, encoded, *small.size)
+            if fmt == BC3:
+                # Lossy RGB565. Compare visible color and alpha, ignoring hidden RGB.
+                diff = ImageChops.difference(decoded.convert("RGBa"), small.convert("RGBa"))
+                check(all(hi <= limit for (_, hi), limit in zip(diff.getextrema(), (64, 64, 64, 19))),
+                      "bc3-round-trip-error")
+            else:
+                check(decoded.tobytes() == small.tobytes(), "bgra-round-trip-error")
+        result.extend(encoded)
+    check(not alpha["zero"] or alpha["partial"], "binary-alpha")
+    check(len(result) == w*h*(1 if fmt == BC3 else 4) < len(raw), "no-reduction")
+    return bytes(result)
+
+
+def single_v8(data, cap, verify_pixels):
+    tex = Texture(data)
+    ex = u(data, 32)
+    check(tex.table+32 <= ex and ex+72 <= tex.header <= tex.platform-24,
+          "overlapping-metadata")
+    check(unpack("<Q", data, ex+32)[0] == TEXTURE2D, "not-texture2d")
+    check(tex.count == 1 and u(data, tex.table+24) == INLINE, "not-inline-single")
+    width, height, fmt = tex.width, tex.height, tex.fmt
+    w, h = single_size(fmt, width, height, cap)
+    check(surface(fmt, w, h)[2] < tex.sizes[0], "no-reduction")
+    rows = 4 if fmt == BC3 else 1
+    raw = layout(data[tex.first+4:-28], width, height//rows, encode=False)
+    encoded = resample_color(fmt, raw, width, height, w, h, verify_pixels)
+    tiled = layout(encoded, w, h//rows, encode=True)
+    new, _ = tex.trim(data, b"", single=(w, h, tiled))
+    check(len(new) < len(data), "no-reduction")
+    if verify_pixels:
+        after = Texture(new)
+        check((after.width, after.height, after.fmt) == (w, h, fmt) and
+              layout(new[after.first+4:-28], w, h//rows, encode=False) == encoded,
+              "tiled-round-trip-error")
+    return new
 
 
 # UE script object IDs for LightMapTexture2D, ShadowMapTexture2D and
@@ -738,6 +862,177 @@ def collect(a, drop, prefix, portraits, minimum, excluded=()):
     check(not drop or matched == 1, "missing or ambiguous mip selection")
 
 
+def single_candidates(names, paths, ids, span, transform, excluded=()):
+    """Account only requested paths, consistently in inflated .uasset bytes."""
+    counts, sizes = Counter(), Counter()
+    packages = Counter(key[:8] for key in ids)
+    saved = 0
+    for name in sorted(set(names)):
+        i = paths.get(name)
+        size = span(i)[1] if i is not None else 0
+        try:
+            check(i is not None, "missing-path")
+            check(ids[i][:8] not in excluded, "excluded-package")
+            for reason, pattern in PROTECTED.items():
+                check(not re.search(pattern, name, re.I), reason)
+            check(packages[ids[i][:8]] == 1 and name[:-6]+"ubulk" not in paths,
+                  "shared-or-bulk-package")
+            check(size <= 257 << 20, "oversized-package")
+            new = transform(i)
+            check(len(new) < size, "no-reduction")
+        except (ValueError, struct.error, OverflowError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else "malformed-layout"
+            print(f"skip {name}: {reason}")
+        else:
+            reason = "eligible"
+            saved += size - len(new)
+            print(f"eligible {name}: {size} -> {len(new)} bytes")
+            yield name, new, b""
+        counts[reason] += 1
+        sizes[reason] += size
+    print(f"single-mip eligible count={counts['eligible']} bytes={sizes['eligible']} saved={saved}")
+    for reason in sorted(counts.keys() - {"eligible"}):
+        print(f"single-mip skipped reason={reason} count={counts[reason]} bytes={sizes[reason]}")
+
+
+def single_v3(ue4, data, cls, cap, verify_pixels):
+    """UE4.27 Zen uses cooked offsets and inline FByteBulkData, unlike v8."""
+    ex, bundles, graph, graph_size = unpack("<4I", data, 44)
+    pos = graph + graph_size
+    check(64 <= ex and ex+72 == bundles and bundles+24 == graph and pos < len(data)
+          and unpack("<6I", data, bundles) == (0, 2, 0, 0, 0, 1), "not-solo-export")
+    check(data[ex+32:ex+40] == cls, "not-texture2d")
+    original, length = unpack("<QQ", data, ex)
+    check(pos + length == len(data), "export-length")
+
+    def parse(raw):
+        return ue4.parse_texture(lambda at, n: raw[at:at+n], pos, len(raw)-pos)
+
+    tex = parse(data)
+    check(not tex.first and len(tex.mips) == 1 and tex.mips[0].flags == INLINE,
+          "not-inline-single")
+    m = tex.mips[0]
+    fmt = tex.fmt.encode("ascii") + b"\0"
+    w, h = single_size(fmt, m.w, m.h, cap)
+    delta = original - pos
+    start = m.at+24
+    check(0 <= m.offset == start+delta and unpack("<q", data, tex.at-8)[0] == len(data)+delta-8
+          and data[-12:] == bytes(12), "invalid-cooked-offset-or-tail")
+    raw = resample_color(fmt, data[start:-24], m.w, m.h, w, h, verify_pixels)
+    out = bytearray(data[:start]) + raw + pack("<3I", w, h, 1) + data[-12:]
+    put("<2I", out, tex.at, w, h)
+    put("<2I", out, m.at+8, len(raw), len(raw))
+    put("<Q", out, ex+8, len(out)-pos)
+    put("<q", out, tex.at-8, len(out)+delta-8)
+    after = parse(out)
+    check(len(out) < len(data) and after.fmt == tex.fmt and len(after.mips) == 1 and
+          (after.mips[0].w, after.mips[0].h, after.mips[0].size, after.mips[0].offset)
+          == (w, h, len(raw), m.offset) and out[start:-24] == raw, "ue4-round-trip-error")
+    return bytes(out), (ex, pos, tex)
+
+
+def write_v3(ue4, store, source, path, changes, staged):
+    """Rebuild an unsigned v3 pair. Copy untouched compressed blocks verbatim."""
+    toc = store.toc
+    index = bytearray(store.data[:toc.blocks_at])
+    tail = bytearray(store.data[toc.blocks_at+12*toc.block_count:])
+    blocks, digests = bytearray(), {}
+    with path.with_suffix(".ucas").open("xb") as out:
+        for i, (base, size) in sorted(enumerate(store.spans), key=lambda item: item[1]):
+            at = toc.offsets_at + 10*i
+            index[at:at+5] = (len(blocks)//12 * toc.block_size).to_bytes(5, "big")
+            if i in staged:
+                raw = staged[i].read_bytes()
+                index[at+5:at+10] = len(raw).to_bytes(5, "big")
+                meta = len(tail) - 33*(toc.entries-i)
+                tail[meta:meta+32] = hashlib.sha1(raw).digest() + bytes(12)
+                tail[meta+32] &= ~1
+                digests[i] = hashlib.sha256(raw).digest()
+                for start in range(0, len(raw), toc.block_size):
+                    part = raw[start:start+toc.block_size]
+                    blocks += out.tell().to_bytes(5, "little") + len(part).to_bytes(3, "little")*2 + b"\0"
+                    out.write(part)
+                    out.write(bytes(-len(part) % 16))
+                continue
+            for j in range(base//toc.block_size, (base+size+toc.block_size-1)//toc.block_size):
+                p = toc.blocks_at + j*12
+                entry = store.data[p:p+12]
+                store.files[0].seek(int.from_bytes(entry[:5], "little"))
+                length = aligned(int.from_bytes(entry[5:8], "little"))
+                block = store.files[0].read(length)
+                check(len(block) == length, "short v3 block")
+                blocks += out.tell().to_bytes(5, "little") + entry[5:]
+                out.write(block)
+        check(out.tell() <= toc.partition_size, "partition overflow")
+    put("<I", index, 28, len(blocks)//12)
+    path.write_bytes(index + blocks + tail)
+    with ue4.container(path, None) as result:
+        ue4.verify(store, result, changes, digests)
+
+    def pair_size(p):
+        return p.stat().st_size + p.with_suffix(".ucas").stat().st_size
+
+    before, after = pair_size(source), pair_size(path)
+    check(after < before, "v3 replacement pair would not shrink")
+    print(f"Verified {len(changes)} UE4 textures, pair {before} -> {after} bytes")
+
+
+def run_v3(args, cap):
+    # Lazy import keeps the legacy v8 tool standalone.
+    original_path = sys.path.copy()
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import o2n_ue_tex_downscale as ue4
+    finally:
+        sys.path[:] = original_path
+    with ue4.container(args.source.with_name("global.utoc"), None) as global_store:
+        cls = ue4.texture_class(global_store)
+    with ue4.container(args.source, None) as store:
+        ue4.validate_writer(store)
+        check(not store.toc.encrypted, "encrypted UE4 container")
+        end = 0
+        for base, length in sorted(store.spans):
+            check(length and base >= end and base+length <= store.toc.block_count*store.toc.block_size,
+                  "overlapping or invalid UE4 chunk span")
+            end = base+length
+        header, data, offsets = ue4.header_entries(store)
+        paths = {name: i for i, name in store.paths.items()}
+        check(len(paths) == len(store.paths), "ambiguous paths")
+        changes = {}
+
+        def transform(i):
+            key = store.ids[i]
+            check(key[8:] == bytes(3)+b"\x02" and key[:8] in offsets, "bad-chunk")
+            at = offsets[key[:8]]
+            check(unpack("<QII", data, at) == (store.spans[i][1], 1, 1), "bad-package-store")
+            raw, record = single_v3(ue4, store.read(i), cls, cap, args.verify or not args.dry_run)
+            changes[i] = record
+            put("<Q", data, at, len(raw))
+            return raw
+
+        singles = single_candidates(args.single_mip, paths, store.ids, store.spans.__getitem__, transform)
+        if args.dry_run:
+            for _ in singles:
+                pass
+            return
+        check(not args.out.exists() and not args.out.resolve().is_relative_to(args.source.resolve().parent),
+              "choose an unused v3 output directory outside the source directory")
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.out.parent, prefix=".ue4-") as tmp:
+            staged = {}
+            for name, raw, _ in singles:
+                i = paths[name]
+                staged[i] = Path(tmp) / str(i)
+                staged[i].write_bytes(raw)
+            check(changes, "no matches")
+            staged[header] = Path(tmp) / str(header)
+            staged[header].write_bytes(data)
+            path = Path(tmp) / "pair" / args.source.name
+            path.parent.mkdir()
+            write_v3(ue4, store, args.source, path, changes, staged)
+            path.parent.rename(args.out)
+
+
 def map_candidates(a, prefix, excluded=()):
     names = [p for p in a.paths if p.startswith(prefix) and p.endswith("_BuiltData.ubulk")]
     for p in sorted(names, key=lambda name: -a.span(a.paths[name])[1]):
@@ -834,9 +1129,32 @@ def main():
     parser.add_argument("--bgra-min-mib", type=int, default=16)
     parser.add_argument("--portrait-prefix")
     parser.add_argument("--map-prefix", help="experimental BuiltData trimming (off by default)")
-    parser.add_argument("--verify", action="store_true", help="verify existing patch if no --out")
+    parser.add_argument("--single-mip", action="append", metavar="PATH",
+                        help="exact reviewed static sRGB .uasset path (repeatable, Pillow 13)")
+    parser.add_argument("--max-size", type=int, help="single-mip longest side cap (default 1024)")
+    parser.add_argument("--linear-ue4", action="store_true",
+                        help="confirm tight linear UE4.27 v3 layout, write full replacement pair")
+    parser.add_argument("--dry-run", action="store_true", help="report single-mip candidates without writing")
+    parser.add_argument("--verify", action="store_true",
+                        help="check pixel round trip during dry run, or verify existing v8 patch if no --out")
     args = parser.parse_args()
-    if args.out:
+    if args.single_mip:
+        if any((args.drop, args.bgra_prefix, args.portrait_prefix, args.map_prefix)):
+            parser.error("use --single-mip separately from legacy selection flags")
+        if not (args.out or args.dry_run):
+            parser.error("--single-mip requires --dry-run or --out")
+        if any(not p.endswith(".uasset") or re.search(r"[*?\[\\]", p) for p in args.single_mip):
+            parser.error("provide exact slash-separated .uasset paths")
+        cap = 1024 if args.max_size is None else args.max_size
+        if not 1 <= cap <= 8192:
+            parser.error("--max-size must be 1..8192")
+        if args.linear_ue4:
+            if args.exclude_utoc or args.patch_suffix != "_999_P" or args.source.suffix != ".utoc":
+                parser.error("--linear-ue4 requires a source .utoc without v8 patch options")
+            return run_v3(args, cap)
+    elif args.dry_run or args.linear_ue4 or args.max_size is not None:
+        parser.error("--dry-run, --linear-ue4 and --max-size require --single-mip")
+    if args.out or args.dry_run:
         a = Store(args.source)
         excluded = set()
         containers = set()
@@ -844,8 +1162,19 @@ def main():
             previous = Store(path)
             excluded.update(previous.package_ids())
             containers.add(previous.container)
-        singles = collect(a, args.drop, args.bgra_prefix, args.portrait_prefix,
-                          args.bgra_min_mib, excluded)
+        if args.single_mip:
+            def transform(i):
+                check(a.ids[i][8:] == bytes(3)+b"\x01", "bad-chunk")
+                return single_v8(a.read(i), cap, args.verify or not args.dry_run)
+
+            singles = single_candidates(args.single_mip, a.paths, a.ids, a.span, transform, excluded)
+            if args.dry_run:
+                for _ in singles:
+                    pass
+                return
+        else:
+            singles = collect(a, args.drop, args.bgra_prefix, args.portrait_prefix,
+                              args.bgra_min_mib, excluded)
         maps = map_candidates(a, args.map_prefix, excluded) if args.map_prefix else ()
         assemble(a, args.out, singles, maps, args.patch_suffix, containers)
     elif args.verify:

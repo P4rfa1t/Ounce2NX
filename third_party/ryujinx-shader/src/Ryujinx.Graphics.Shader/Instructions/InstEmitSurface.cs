@@ -656,7 +656,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool useComponents,
             bool byteAddress,
             bool isBindless,
-            int cbufSlot = TextureOperation.DefaultCbufSlot)
+            int cbufSlot = TextureOperation.DefaultCbufSlot,
+            RegisterType handleType = RegisterType.Gpr)
         {
             SamplerType type = ConvertSamplerType(dimensions);
 
@@ -692,7 +693,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 sourcesList.Add(cbufSlot != TextureOperation.DefaultCbufSlot
                     ? Cbuf(cbufSlot, imm)
-                    : context.Copy(Register(srcC, RegisterType.Gpr)));
+                    : context.Copy(Register(srcC, handleType)));
             }
 
             int coordsCount = type.Dimensions;

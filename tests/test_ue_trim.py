@@ -1,5 +1,6 @@
 """Synthetic fixtures for the restricted UE texture patch writer."""
 import hashlib
+from importlib.util import find_spec
 from pathlib import Path
 import random
 import struct
@@ -7,6 +8,7 @@ import sys
 import io
 import unittest
 import tempfile
+import zlib
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/host"))
@@ -300,6 +302,220 @@ class TrimTest(unittest.TestCase):
             return io.BytesIO(files[name]) if mode == "rb" else Sink(name)
 
         return patch.object(Path, "open", open_file)
+
+
+def inline_v8(width=32, height=32, fmt=trim.BGRA, pixels=None):
+    original, _ = fixture()
+    h = trim.u(original, 4)
+    head = bytearray(original[:h])
+    struct.pack_into("<Q", head, 128+32, trim.TEXTURE2D)
+    data = bytearray(48)
+    data += struct.pack("<4I", width, height, 0x40000001, len(fmt)) + fmt
+    data += struct.pack("<5I", trim.layout_word(fmt, width, height), 0, 0, 1, 0)
+    if pixels is None:
+        pixels = b"\x00\x20\xff\xff" * (width*height)
+    tiled = trim.layout(pixels, width, height//4 if fmt == trim.BC3 else height, encode=True)
+    struct.pack_into("<QqQII", head, 96, len(data), -1, len(tiled), trim.INLINE, 0)
+    data += tiled + struct.pack("<3I", width, height, 1) + bytes(12)
+    struct.pack_into("<Q", data, 24, len(data)-32)
+    struct.pack_into("<Q", head, 136, len(data))
+    return bytes(head + data + trim.word(0x9e2a83c1))
+
+
+def v3_container(path, chunks, names=(), compress=False):
+    directory = trim.encode_directory("../../../", names) if names else b""
+    ids, spans, blocks, data, meta = (bytearray() for _ in range(5))
+    for key, kind, raw in chunks:
+        ids += key + bytes(3) + bytes([kind])
+        spans += (len(blocks)//12*4096).to_bytes(5, "big") + len(raw).to_bytes(5, "big")
+        for start in range(0, len(raw), 4096):
+            block = raw[start:start+4096]
+            stored = zlib.compress(block) if compress else block
+            blocks += len(data).to_bytes(5, "little") + len(stored).to_bytes(3, "little")
+            blocks += len(block).to_bytes(3, "little") + bytes([compress])
+            data += stored + bytes(-len(stored) % 16)
+        meta += hashlib.sha1(raw).digest() + bytes(12) + bytes([compress])
+    methods = b"zlib".ljust(32, b"\0") if compress else b""
+    header = trim.ue.IOSTORE_HEADER.pack(trim.ue.IOSTORE_MAGIC, 3, 144, len(chunks), len(blocks)//12,
+                                         12, compress, 32, 4096, len(directory), 1, 0, bytes(16),
+                                         8 + compress, 2**64-1)
+    path.write_bytes(header.ljust(144, b"\0") + ids + spans + blocks + methods + directory + meta)
+    path.with_suffix(".ucas").write_bytes(data)
+
+
+def v3_fixture(root, *, bad_offset=False, compress=False):
+    cls = b"testtype"
+    v3_container(root/"global.utoc", [(bytes(8), 8, b"\0\x09Texture2D"),
+                                     (bytes(8), 7, trim.word(1) + bytes(8) + cls + bytes(16))])
+    pos, delta = 160, 40
+    data = bytearray(pos)
+    struct.pack_into("<4I", data, 44, 64, 136, pos, 0)
+    data[96:104] = cls
+    struct.pack_into("<6I", data, 136, 0, 2, 0, 0, 0, 1)
+    data += bytes(8) + struct.pack("<4I", 32, 32, 1, len(trim.BGRA)) + trim.BGRA
+    data += struct.pack("<2I", 0, 1)
+    data += struct.pack("<4Iq", 1, trim.INLINE, 4096, 4096, len(data)+24+delta+bad_offset)
+    data += bytes([255, 0, 0, 255, 0, 0, 255, 255])*512 + struct.pack("<3I", 32, 32, 1) + bytes(12)
+    struct.pack_into("<q", data, pos, len(data)+delta-8)
+    struct.pack_into("<QQ", data, 64, pos+delta, len(data)-pos)
+    key = b"package1"
+    header = (bytes(8) + struct.pack("<IIIQI", 1, 0, 8, 0, 1) + key +
+              struct.pack("<IQII", 32, len(data), 1, 1) + bytes(16))
+    source = root/"Sample.utoc"
+    v3_container(source, [(key, 2, data), (bytes(8), 10, header), (b"otherkey", 1, b"unchanged")],
+                 ["T_Field.uasset"], compress)
+    return source
+
+
+def run_cli(*args):
+    with patch.object(sys, "argv", ["trim", *map(str, args)]), patch("sys.stdout", new_callable=io.StringIO) as out:
+        trim.main()
+    return out.getvalue()
+
+
+class SingleMipGuardTests(unittest.TestCase):
+    def test_protected_and_unlisted_paths_never_read(self):
+        paths = ["Fonts/A", "Glyph", "T_ColorLUT", "T_NormalMap", "T_Normal", "T_N", "T_BC5",
+                 "Character_Mask", "T_ID", "T_Alpha", "UI/Menu", "T_Atlas", "Sprites/Char",
+                 "T_Cube", "T_Array", "T_3D", "T_Volume", "T_ORM", "T_Lightmap"]
+        names = [p+".uasset" for p in paths]
+        indices = {p: i for i, p in enumerate(names + ["Unlisted.uasset"])}
+        ids = [struct.pack("<Q", i) for i in indices.values()]
+        read = Mock(side_effect=AssertionError("protected path read"))
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(list(trim.single_candidates(names, indices, ids, lambda i: (0, 123), read)), [])
+        self.assertIn("reason=normal count=4 bytes=492", out.getvalue())
+        read.assert_not_called()
+
+    def test_cli_requires_exact_opt_in(self):
+        with patch("sys.stderr", new_callable=io.StringIO):
+            for args in (("--dry-run",), ("--max-size", "16"), ("--linear-ue4",),
+                         ("--single-mip", "A.uasset"), ("--single-mip", "*.uasset", "--dry-run"),
+                         ("--single-mip", "A.uasset", "--dry-run", "--bgra-prefix", "A"),
+                         ("--single-mip", "A.uasset", "--dry-run", "--max-size", "0")):
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    run_cli("Test.utoc", *args)
+
+    def test_bad_metadata_and_size_rejected(self):
+        data = inline_v8()
+        for offset in (96, 112, 120, 136, 160, 240+24, 240+56, len(data)-20):
+            bad = bytearray(data)
+            bad[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                trim.single_v8(bad, 16, True)
+        for raw, cap, reason in ((data, 32, "within-cap"), (inline_v8(24), 16, "npot"),
+                                 (inline_v8(8, 8), 4, "no-reduction"), (inline_v8(128), 16, "strip"),
+                                 (data.replace(trim.BGRA, b"PF_BC5\0".ljust(len(trim.BGRA), b"\0")),
+                                  16, "pixel format")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                trim.single_v8(raw, cap, True)
+
+
+@unittest.skipUnless(find_spec("PIL"), "optional Pillow")
+class SingleMipTests(unittest.TestCase):
+    def test_linear_light_alpha_and_layout(self):
+        # Black + white average to sRGB 188. Hidden blue must not bleed into red.
+        row = bytes([0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 128])*8
+        data = inline_v8(pixels=row*32)
+        new = trim.single_v8(data, 16, True)
+        tex = trim.Texture(new)
+        self.assertEqual((tex.width, tex.height, tex.count, tex.sizes), (16, 16, 1, [1024]))
+        self.assertEqual(len(data)-len(new), 3072)
+        self.assertEqual(new[96:112], data[96:112])
+        self.assertEqual(trim.u(new, tex.first-16), 0x10001)
+        pixels = trim.layout(new[tex.first+4:-28], 16, 16, encode=False)
+        self.assertEqual(pixels, bytes([188, 188, 188, 255, 0, 0, 255, 64])*128)
+        with self.assertRaisesRegex(ValueError, "binary-alpha"):
+            trim.single_v8(inline_v8(pixels=bytes([0, 0, 0, 0, 0, 0, 255, 255])*512), 16, True)
+
+    def test_bc3_roundtrip_and_corrupt_encoder(self):
+        from PIL import Image
+        image = Image.new("RGBA", (128, 64), (255, 0, 0, 128))
+        image.paste((0, 255, 0, 255), (64, 0, 128, 64))
+        data = inline_v8(128, 64, trim.BC3, trim.encode_bc3(image))
+        new = trim.single_v8(data, 32, True)
+        tex = trim.Texture(new)
+        self.assertEqual((tex.width, tex.height, tex.count, tex.sizes), (32, 16, 1, [1024]))
+        blocks = trim.layout(new[tex.first+4:-28], 32, 4, encode=False)
+        decoded = Image.frombytes("RGBA", (32, 16), blocks, "bcn", 3)
+        self.assertEqual(decoded.getpixel((0, 0)), (255, 0, 0, 128))
+        self.assertEqual(decoded.getpixel((31, 15)), (0, 255, 0, 255))
+        with patch.object(trim, "encode_bc3", return_value=bytes(512)):
+            with self.assertRaisesRegex(ValueError, "round-trip"):
+                trim.single_v8(data, 32, True)
+
+    def test_v3_no_publication_on_growth_or_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = Path(tmp)/"Paks", Path(tmp)/"Output"
+            root.mkdir()
+            source = v3_fixture(root, compress=True)
+            args = (source, "--linear-ue4", "--single-mip", "../../../T_Field.uasset",
+                    "--max-size", 16, "--out", out)
+            with self.assertRaisesRegex(ValueError, "would not shrink"):
+                run_cli(*args)
+            self.assertFalse(out.exists())
+            toc = bytearray(source.read_bytes())
+            offset = trim.ue.iostore_toc(toc).offsets_at+10
+            toc[offset:offset+5] = bytes(5)
+            source.write_bytes(toc)
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                run_cli(*args)
+            self.assertEqual(list(Path(tmp).iterdir()), [root])
+
+    def test_v3_replacement_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = Path(tmp)/"Paks", Path(tmp)/"Output"
+            root.mkdir()
+            source = v3_fixture(root)
+            args = (source, "--linear-ue4", "--single-mip", "../../../T_Field.uasset",
+                    "--max-size", 16, "--verify", "--out", out)
+            report = run_cli(*args, "--dry-run")
+            self.assertIn("saved=3072", report)
+            self.assertFalse(out.exists())
+            self.assertIn("Verified 1 UE4", run_cli(*args))
+            import o2n_ue_tex_downscale as ue4
+            with ue4.container(out/source.name, None) as store:
+                data = store.read(0)
+                self.assertEqual(store.read(2), b"unchanged")
+                self.assertEqual(struct.unpack_from("<Q", store.read(1), 44)[0], len(data))
+                self.assertEqual(struct.unpack_from("<QQ", data, 64), (200, len(data)-160))
+                self.assertEqual(struct.unpack_from("<q", data, 160)[0], len(data)+32)
+                tex = ue4.parse_texture(lambda at, n: data[at:at+n], 160, len(data)-160)
+                m, = tex.mips
+                self.assertEqual((m.w, m.h, m.offset, m.size), (16, 16, m.at+24+40, 1024))
+                self.assertEqual(data[m.at+24:-24], bytes([188, 0, 188, 255])*256)
+            with self.assertRaisesRegex(ValueError, "unused"):
+                run_cli(*args)
+            v3_fixture(root, bad_offset=True)
+            self.assertIn("reason=invalid-cooked-offset", run_cli(*args, "--dry-run"))
+
+    def test_dry_run_and_v8_patch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trim, "digest", lambda d: hashlib.sha1(d).digest()):
+            source, out = Path(tmp)/"Test.utoc", Path(tmp)/"out"
+            names = ["Game/T_Rock.uasset", "Game/T_Mask.uasset", "Game/T_Hill.uasset"]
+            entries, assets = {}, {}
+            data = inline_v8()
+            for i, name in enumerate(names):
+                key = struct.pack("<Q", i+1)
+                entries[key] = (b"", b"")
+                assets[name] = (key+bytes(3)+b"\x01", data)
+            trim.write(source, "../../../", b"test-cid", entries, assets)
+            args = (source, "--single-mip", names[0], "--single-mip", names[1], "--max-size", 16,
+                    "--out", out, "--verify")
+            report = run_cli(*args, "--dry-run")
+            self.assertFalse(out.exists())
+            self.assertIn(f"eligible count=1 bytes={len(data)} saved=3072", report)
+            self.assertIn(f"reason=mask-id count=1 bytes={len(data)}", report)
+            self.assertNotIn(names[2], report)
+            run_cli(*args)
+            path = out/"Test_999_P.utoc"
+            result = trim.Store(path)
+            self.assertEqual(result.paths, {names[0]: 0})
+            self.assertEqual(result.read(0), trim.single_v8(data, 16, True))
+            self.assertEqual(trim.Store(source).read(0), data)
+            self.assertIn("Verified 1", run_cli(path, "--verify"))
+            report = run_cli(*args, "--dry-run", "--exclude-utoc", path)
+            self.assertIn("reason=excluded-package", report)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,64 @@ sp = load("o2n_shpack", "tools/host/o2n_shpack.py")
 
 
 class P3RHotspotSwapTests(unittest.TestCase):
+    def test_independent_post_and_depth_options(self):
+        prepare = load("p3r_prepare_options", "games/persona-3-reload/prepare_shaders.py")
+        defaults = set()
+        groups = {}
+        swaps = {}
+        precedence = {
+            "4831dc58d11b7dd1": "@post:fast",
+            "44a60258fce4d0b2": "@gbuffer:fast",
+        }
+        contact_post = {
+            "044d32ed27dea51e", "08dc9fd2ed6a0ebc", "0d495619ba90aafb", "0dae808ab4c71044",
+            "47881f7b5b71dd8a", "8cd85f038492bc45", "94fb779958f0876f", "9e955aedc6c1e056",
+            "ac878e50ec57a577", "b45e21eae057cfcc", "dfe45db140cfcde7", "f9394b2088ffe9e5",
+        }
+        precedence.update(dict.fromkeys(contact_post, "@post:fast"))
+        ordered_options = {key: [] for key in precedence}
+        for path in sorted((prepare.PROFILE / "patches").glob("*.ini")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("option = ") and line.split()[3] == "on":
+                    defaults.add(line.split()[2])
+                if line.startswith("shader_swap = "):
+                    option, key, dest = line.split()[2:5]
+                    group, mode = option[1:].split(":")
+                    if key in precedence:
+                        ordered_options[key].append(option)
+                    else:
+                        self.assertEqual(groups.setdefault(key, group), group, key)
+                    self.assertNotIn((key, mode), swaps)
+                    swaps[key, mode] = dest
+        self.assertLessEqual(len(swaps), 2048)
+        self.assertCountEqual(swaps.values(), (d for _, _, _, d in prepare.swaps()))
+        self.assertEqual({o for o in defaults
+                          if o.split(":")[0] in ("outline", "mblur", "depth", "pshadow")},
+                         {"outline:game", "mblur:fast", "depth:fast", "pshadow:game"})
+        for key, fallback in precedence.items():
+            with self.subTest(key=key):
+                group = "contact" if key in contact_post else "mblur"
+                off = f"@{group}:off"
+                self.assertEqual(ordered_options[key], [off, fallback])
+                for active, expected in (({off, fallback}, off), ({off}, off),
+                                         ({fallback}, fallback), (set(), None)):
+                    first = next((option for option in ordered_options[key] if option in active), None)
+                    self.assertEqual(first, expected)
+        self.assertEqual(list(groups.values()).count("pshadow"), 74)
+        for key in ("340ae88bf58bb08a", "e90ef4c1ed5be35d", "da7de4c2495cd922"):
+            self.assertEqual(groups[key], "pshadow")
+        self.assertEqual(groups["5199e5f62b777c76"], "post")
+        self.assertEqual(swaps["eae86558e1c629f7", "fast"], "c774412babf01a3e")
+        self.assertEqual(swaps["eae86558e1c629f7", "off"], "5d9a15aa11bbb4ab")
+        self.assertEqual(groups["eae86558e1c629f7"], "mblur")
+        self.assertEqual(list(groups.values()).count("depth"), 17)
+        balanced = {d for _, _, _, d in prepare.swaps(balanced=True)}
+        self.assertEqual(len(balanced), len(prepare.BALANCED))
+        for key in ("b5e69936ea0d1a5f", "0b0dcd934d3ee178"):
+            self.assertEqual(groups[key], "outline")
+            self.assertEqual(len({swaps[key, m] for m in ("game", "fast", "off")}), 3)
+            self.assertIn(swaps[key, "game"], balanced)
+
     def test_profile_hotspot_keys_match_generation_and_caps(self):
         prepare = load("p3r_prepare_swaps", "games/persona-3-reload/prepare_shaders.py")
         expected = {
@@ -99,6 +157,28 @@ class SwapTests(unittest.TestCase):
         return sb.Opts(flags + ["--profile", str(self.profile), "--uam", __file__,
                                 "--xlate", __file__, str(self.root / "extract"),
                                 str(self.glsl.parent)])
+
+    def test_uam_retry_environment_and_cache_signature(self):
+        opts = self.options()
+        opts.tools = {"uam": "test"}
+        opts.stock_pass = True
+        signatures = []
+        for override, expected in ((None, "16"), ("0", "0"), ("8", "8")):
+            with self.subTest(override=override), mock.patch.dict(sb.os.environ, O2N_UAM_MAXREG="48"), \
+                    mock.patch.object(sb, "setarch_prefix", return_value=[]):
+                if override is None:
+                    sb.os.environ.pop("UAM_RA_RETRIES", None)
+                else:
+                    sb.os.environ["UAM_RA_RETRIES"] = override
+                compiler = sb.Compiler(opts)
+                with mock.patch.object(sb.subprocess, "run", return_value=sb.subprocess.CompletedProcess(
+                        [], 0, "", "")) as run:
+                    compiler.run("ps", "output", "input", admitted=True)
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["UAM_RA_RETRIES"], expected)
+                self.assertNotIn("O2N_UAM_MAXREG", env)
+                signatures.append(compiler.signature({"key": FROM, "stage": "ps"}, "digest"))
+        self.assertEqual(len(set(signatures)), 3)
 
     def test_optional(self):
         opts = self.options()

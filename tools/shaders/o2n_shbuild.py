@@ -76,6 +76,12 @@ options:
                   warps of it fit on an SM. Part of each result's memo, so a
                   changed cap compiles again. The profile's maxregs.txt is
                   loaded first if present. Later --maxregs files win per key.
+  --auto-maxregs  sweep uncapped PS/VS/CS using 64+ registers. Keep the lowest
+                  cap that gains warps with zero graphics scratch or no extra
+                  compute scratch and at most 8% code growth plus 256 bytes.
+  --auto-maxregs-out FILE
+                  write selected automatic caps and measurements as a TSV
+                  readable by --maxregs (requires --auto-maxregs)
   --workers N     same bounded memory-aware pool as -j N
   --tune          compare up to seven alternatives against the baseline
   --hot-list FILE restrict --tune to keys in shaders-loaded.txt
@@ -796,6 +802,26 @@ class UamChanges:
         return True
 
 
+def select_auto_win(opts, key, win):
+    """Report only the variant chosen for packing, including on cache hits."""
+    if getattr(opts, "auto_maxregs", False):
+        if win is None:
+            opts.auto_wins.pop(key, None)
+        else:
+            opts.auto_wins[key] = win
+
+
+def write_auto_maxregs(path, wins):
+    """Comment the measurements so read_maxregs can consume the same TSV."""
+    fields = ("stage", "family", "orig_gprs", "new_gprs", "orig_warps", "new_warps",
+              "orig_code", "new_code", "orig_scratch", "new_scratch")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with atomic_output(path, encoding="utf-8", newline="\n") as f:
+        print("#key", "cap", "#", *fields, sep="\t", file=f)
+        for key, win in sorted(wins.items()):
+            print(key, win["cap"], "#", *(win[field] for field in fields), sep="\t", file=f)
+
+
 def read_maxregs(path):
     """{key: register cap} from '<key> <n>' lines ('#' starts a comment)."""
     caps = {}
@@ -996,6 +1022,9 @@ class Opts:
         self.compute_cbuf_opt = self.packed_fp16 = self.merge_u16_triples = self.relax_frag_precise = False
         self.label = ""  # in the progress lines: "second version: " for that build
         self.maxregs = {}
+        self.auto_maxregs = False
+        self.auto_maxregs_out = None
+        self.auto_wins = {}
         self.j = default_jobs()
         self.timeout, self.mem = 3600, None
         self.uam = uam_path(ROOT)
@@ -1004,7 +1033,7 @@ class Opts:
         it = iter(argv)
         for a in it:
             if a in ("--tune", "--c1-fold", "--licm", "--prune-varyings", "--strict-swaps",
-                     "--packed-fp16", "--merge-u16-triples", "--relax-frag-precise"):
+                     "--auto-maxregs", "--packed-fp16", "--merge-u16-triples", "--relax-frag-precise"):
                 setattr(self, a[2:].replace("-", "_"), True)
             elif a == "--hot-list":
                 self.hot_list = next(it, None)
@@ -1023,7 +1052,8 @@ class Opts:
             elif a == "--allow-partial":
                 self.allow_partial = True
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--workers", "--timeout",
-                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
+                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile",
+                       "--auto-maxregs-out"):
                 v = next(it, None)
                 if v is None:
                     die("%s needs a value" % a)
@@ -1048,6 +1078,8 @@ class Opts:
                     self.uam = uam_path(ROOT, v)
                 elif a == "--host":
                     self.host = os.path.abspath(v)
+                elif a == "--auto-maxregs-out":
+                    self.auto_maxregs_out = v
                 elif a == "--maxregs":
                     self.maxregs.update(read_maxregs(v))
                 elif a == "--profile":
@@ -1060,6 +1092,8 @@ class Opts:
                 pos.append(a)
         if len(pos) != 2:
             sys.exit(__doc__)
+        if self.auto_maxregs_out and not self.auto_maxregs:
+            die("--auto-maxregs-out requires --auto-maxregs")
         if self.hot_list and not self.tune:
             die("--hot-list requires --tune")
         if self.tune:
@@ -1420,12 +1454,21 @@ def compile_stock_overrides(opts, jobs, comp, fails):
     else:
         return None
     caps = {}
+    pinned = set()
     with open(path, encoding='utf-8') as rows:
         for line in rows:
-            key, cap = line.split()
-            if not KEY.fullmatch(key) or key in caps or not 0 <= int(cap) <= 255:
+            fields = line.split()
+            # Profiles may pin the input, output and transform between the key and cap.
+            if (len(fields) not in (2, 5) or not KEY.fullmatch(fields[0])
+                    or fields[0] in caps or not fields[-1].isdigit()
+                    or not 0 <= int(fields[-1]) <= 255):
                 die('invalid stock override in ' + path)
-            caps[key] = int(cap)
+            key, cap = fields[0], int(fields[-1])
+            if len(fields) == 5:
+                if not all(KEY.fullmatch(pin) for pin in fields[1:3]):
+                    die('invalid stock override pins in ' + path)
+                pinned.add(key)
+            caps[key] = cap
     todo = [j for j in jobs if j['key'] in caps and j['key'] not in fails]
     if not todo:
         return None
@@ -1437,6 +1480,7 @@ def compile_stock_overrides(opts, jobs, comp, fails):
     stock.maxregs = caps
     stock.pool = None
     stock.stock_pass = True
+    stock.auto_maxregs = False
     gd = os.path.join(opts.work, 'glsl')
     for sub in ('glsl', 'dksh', 'comp'):
         os.makedirs(os.path.join(stock.work, sub), exist_ok=True)
@@ -1446,8 +1490,9 @@ def compile_stock_overrides(opts, jobs, comp, fails):
                        check=True, creationflags=CREATE_NO_WINDOW)
         for job in todo:
             key = job['key']
-            if job['stage'] not in ('ps', 'cs') or comp.get(key, (1,))[0]:
-                die('invalid stock fragment or compute shader ' + key)
+            stages = DKSH_PROGRAM_TYPE if key in pinned else ('ps', 'cs')
+            if job['stage'] not in stages or comp.get(key, (1,))[0]:
+                die('invalid original shader for stock override ' + key)
             with open(os.path.join(out, key + '.glsl'), 'rb') as f:
                 stock.sources.record(key, write_glsl(stock, key, f.read()))
     results = {}
@@ -1460,7 +1505,14 @@ def compile_stock_overrides(opts, jobs, comp, fails):
         module = os.path.join(stock.work, 'dksh', key + '.dksh')
         if results[key][0] or module_stage(module) != DKSH_PROGRAM_TYPE[job['stage']]:
             die('stock override failed for ' + key)
+        if key in pinned and job['stage'] != 'cs':
+            import o2n_shpack
+            with open(module, 'rb') as data:
+                dksh = data.read()
+            if not o2n_shpack.valid_dksh(dksh) or o2n_shpack.scratch_of(dksh) != 0:
+                die('stock override requires a valid zero-scratch module for ' + key)
         shutil.copyfile(module, os.path.join(selected.name, key + '.dksh'))
+        select_auto_win(opts, key, None)
     return selected
 
 
@@ -2059,6 +2111,7 @@ def save_jobs(opts, jobs, old=None):
 
 BATCH = 300  # jobs per legacy translator process and batch
 XLATE_RECYCLE = 2000
+UAM_DEFAULT_RA_RETRIES = "16"
 UAM_RECYCLE = 250
 UAM_LARGE = 256 << 10
 XLATE_READY = b'{"ready":1}'
@@ -3200,17 +3253,23 @@ def setarch_prefix():
 
 
 class Compiler:
+    auto_maxregs = False
+
     def __init__(self, opts):
         self.opts = opts
         if not hasattr(opts, "compiled_calls"):
             opts.compiled_calls = {}
+        self.auto_maxregs = getattr(opts, "auto_maxregs", False)
+        if self.auto_maxregs and not hasattr(opts, "auto_wins"):
+            opts.auto_wins = {}
         self.uam_hash = opts.tools["uam"]
         self.uam_id = opts.tools.get("uam_id", "")
         self.changes = UamChanges(opts.uam, self.uam_id, known=opts.tools.get("uam_ids"))
         self.kept = 0  # results of an earlier uam its changes do not reach
         self.kept_lock = threading.Lock()
         self.env = dict(os.environ)
-        self.env.setdefault("UAM_RA_RETRIES", "16")
+        # Both one-shot and batch compilation inherit the same retry policy.
+        self.env.setdefault("UAM_RA_RETRIES", UAM_DEFAULT_RA_RETRIES)
         if getattr(opts, "stock_pass", False):
             self.env.pop("O2N_UAM_MAXREG", None)
         self.prefix = setarch_prefix()
@@ -3290,10 +3349,17 @@ class Compiler:
             worker.close(kill=True)
             return getattr(e, "rc", -1), "error: uam batch: %s" % e
 
+    def should_sweep(self, stage, cap):
+        return self.auto_maxregs and not cap and stage in ("ps", "vs", "cs")
+
     def signature(self, job, digest):
         cap = self.opts.maxregs.get(job["key"], 0)
         env = tuple((k, v) for k, v in self.env_options if not cap or k != "O2N_UAM_MAXREG")
-        return digest, job["stage"], cap, (self.opts.timeout, tuple(self.prefix), env)
+        options = (self.opts.timeout, tuple(self.prefix), env)
+        if self.should_sweep(job["stage"], cap):
+            # An ordinary or legacy cache hit cannot stand in for a completed sweep.
+            options += ("auto-maxregs-v1",)
+        return digest, job["stage"], cap, options
 
     @staticmethod
     def cache_key(signature):
@@ -3399,6 +3465,8 @@ class Compiler:
         calls = m.get("calls")
         for job in group:
             self.opts.compiled_calls[job["key"]] = calls
+            if self.auto_maxregs:
+                select_auto_win(self.opts, job["key"], m.get("auto_win"))
         return signature, group, fresh, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
 
     @staticmethod
@@ -3414,6 +3482,32 @@ class Compiler:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(dst)
         write_json(memo, result)
+
+    def sweep(self, st, module, src, data):
+        """Keep the initial module intact until a verified winner is available."""
+        import o2n_maxregs
+
+        trial = module + ".trial"
+
+        def compile_cap(limit):
+            rc, _ = self.run_source(st, trial, src, data, limit)
+            if rc == 0 and nonempty(trial):
+                with open(trial, "rb") as f:
+                    return f.read()
+            return None
+
+        try:
+            with open(module, "rb") as f:
+                result = o2n_maxregs.auto_cap_shader(compile_cap, st, f.read())
+            if result is None:
+                return None
+            cap, winner, stats = result
+            with open(module, "wb") as f:
+                f.write(winner)
+            family = o2n_maxregs.classify_glsl_family(st, data.decode(errors="replace"))
+            return dict(cap=cap, stage=st, family=family, **stats)
+        finally:
+            remove_temp(trial)
 
     def _compile(self, key, st, dst, memo, h, data, cap):
         t0 = time.time()
@@ -3432,10 +3526,16 @@ class Compiler:
                     rc, note = 0, "compiled without 'precise' (%s)" % last[:120]
                 else:
                     err = err + "; without precise: " + err2[:300]
+            win = None
+            if rc == 0 and self.should_sweep(st, cap) is True:
+                win = self.sweep(st, module, npsrc if retry else src, no_precise if retry else data)
             out = {"glsl": h, "stage": st, "calls": glsl_calls(data), "uam": self.uam_hash, "rc": rc,
                    "err": err[:2000], "secs": round(time.time() - t0, 2), "note": note}
             if self.uam_id:
                 out["uam_id"] = self.uam_id
+            if win:
+                out["auto_win"] = win
+                cap = win["cap"]
             if cap:
                 out["maxreg"] = cap
             self.store(dst, memo, out, module, move=True)
@@ -3775,9 +3875,10 @@ def tune_shaders(opts, jobs, comp, fails, redo):
               "merge-u16-triples": focus if not merge_u16 else [],
               "relax-frag-precise": [j for j in focus if j["stage"] == "ps" and
                                      not opts.relax_frag_precise]}
+    variant_wins = {}
     for name, subset in rounds.items():
         if subset:
-            second_version(opts, subset, comp, fails, redo, tuning=name, scores=scores)
+            variant_wins[name] = second_version(opts, subset, comp, fails, redo, tuning=name, scores=scores)
 
     out = os.path.join(opts.work, "tuned")
     shutil.rmtree(out, ignore_errors=True)
@@ -3791,6 +3892,8 @@ def tune_shaders(opts, jobs, comp, fails, redo):
                 print(key, name, *metrics, int(name == winner), sep="\t", file=f)
             if winner != "baseline":
                 picked[key] = winner
+                if getattr(opts, "auto_maxregs", False):
+                    select_auto_win(opts, key, variant_wins[winner].get(key))
                 for sub, ext in (("dksh", ".dksh"), ("glsl", ".json")):
                     link_or_copy(os.path.join(opts.work, "tune-" + winner, sub, key + ext),
                                  os.path.join(out, key + ext))
@@ -3817,6 +3920,7 @@ def second_version(opts, jobs, comp, fails, redo, *, cbuf=False, previous=(), tu
     bo = Opts.__new__(Opts)
     bo.__dict__.update(opts.__dict__)
     bo.compiled_calls = {}
+    bo.auto_wins = {}
     variant = "cbuf" if cbuf else "b"
     if tuning:
         variant = "tune-" + tuning
@@ -3904,7 +4008,7 @@ def second_version(opts, jobs, comp, fails, redo, *, cbuf=False, previous=(), tu
                 scores[key][tuning] = dksh_metrics(os.path.join(bo.work, "dksh", key + ".dksh"))
         for key in equal:
             scores[key][tuning] = scores[key]["baseline"]
-        return {}
+        return bo.auto_wins
 
     pick_dir = os.path.join(bo.work, "pick")
     shutil.rmtree(pick_dir, ignore_errors=True)
@@ -3936,6 +4040,7 @@ def second_version(opts, jobs, comp, fails, redo, *, cbuf=False, previous=(), tu
         except OSError:
             shutil.copyfile(bd, os.path.join(pick_dir, k + ".dksh"))
         picked[k] = why
+        select_auto_win(opts, k, bo.auto_wins.get(k))
         if why == "only this version builds":
             fails.pop(k, None)
             comp[k] = bcomp[k]
@@ -4068,6 +4173,8 @@ def build(opts):
                                      cbuf=True, previous=picked)
     stock = compile_stock_overrides(opts, jobs, comp, fails)
     jobs = jobs + build_swaps(opts, jobs, comp, fails)
+    if getattr(opts, "auto_maxregs_out", None):
+        write_auto_maxregs(opts.auto_maxregs_out, opts.auto_wins)
 
     stat = collections.defaultdict(collections.Counter)
     xclass, cclass = collections.Counter(), collections.Counter()
@@ -4103,6 +4210,8 @@ def build(opts):
                     if k in opts.fixed:
                         extra.append("%d constant word(s) written in" %
                                      fix_words(read_glsl(opts, k), opts.fixed[k])[1])
+                    if k in getattr(opts, "auto_wins", ()):
+                        extra.append("auto maxregs %d" % opts.auto_wins[k]["cap"])
                     if k in tuned:
                         extra.append("tuned: " + tuned[k])
                     if k in cbuf_picked:

@@ -7,7 +7,7 @@ using System.Text.Json.Nodes;
 
 static class UboBindlessTest
 {
-    private enum Read { Sample, Size, Depth, Samples, Image, ImageStore, Buffer, BufferSize }
+    private enum Read { Sample, Size, Depth, Samples, Image, ImageStore, UniformStore, Buffer, BufferSize }
     private enum Handle { Direct, Register, Indexed, Computed }
 
     public static int Run()
@@ -88,6 +88,12 @@ static class UboBindlessTest
             !poolImage.Code.Contains("uniform image", StringComparison.Ordinal) &&
             !poolImage.Code.Contains("min(", StringComparison.Ordinal));
 
+        ShaderProgram uniformStore = Translate(14, 0x118, Read.UniformStore, Handle.Register);
+        ok &= Check(uniformStore, "SUST.P buffer store via R2UR with independent coordinates and RGBA",
+            uniformStore.Code.Contains("imageStore(imageBuffer(uvec2(", StringComparison.Ordinal) &&
+            uniformStore.Code.Contains("fp_c14.data[17].z", StringComparison.Ordinal) &&
+            uniformStore.Code.Contains(", 3, vec4(1.0, 2.0, 3.0, 4.0))", StringComparison.Ordinal));
+
         ShaderProgram poolStore = Translate(14, 0x118, Read.ImageStore, Handle.Computed);
         ok &= Check(poolStore, "computed image store uses the descriptor pool",
             poolStore.Code.Contains("imageStore(image2D(uvec2(", StringComparison.Ordinal) &&
@@ -152,7 +158,7 @@ static class UboBindlessTest
         int textures = 1 << 20, int samplers = 1 << 12, bool poolHandles = true)
     {
         const int headerSize = 0x80;
-        byte[] code = new byte[headerSize + 7 * 16];
+        byte[] code = new byte[headerSize + 9 * 16];
         BinaryPrimitives.WriteInt32LittleEndian(code, (int)ShaderStage.Fragment << 10);
         BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(0x48), 1); // R0 to color 0.
 
@@ -183,6 +189,13 @@ static class UboBindlessTest
             ulong source = immediate ? 0xb60UL | cbufWord : 0x361UL | (2UL << 32) | (1UL << 59);
             Emit(inst++, always | source | (4UL << 24) | (1UL << 61),
                 (7UL << 17) | (1UL << 8) | 0xff); // TEX R0, (R4, R5), c[bank][byteOffset] or R2, 2D
+        }
+        else if (read == Read.UniformStore)
+        {
+            Emit(inst++, always | 0x802 | (6UL << 16) | (0x40400000UL << 32), movControl); // MOV R6, 3.0f
+            Emit(inst++, always | 0x802 | (7UL << 16) | (0x40800000UL << 32), movControl); // MOV R7, 4.0f
+            Emit(inst++, 0x020673c2, noWriteBarrier | 0xe0000); // R2UR UR6, R2
+            Emit(inst++, 0x2000060403007f9b, noWriteBarrier | 0x08100f00); // SUST.P [R3], R4..R7, UR6
         }
         else if (read is Read.Image or Read.ImageStore)
         {
