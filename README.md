@@ -26,7 +26,7 @@ For DLC from your own dump, see the [desktop guide](docs/gui.md). Rebuild wrappe
 | --- | --- |
 | **Upstream profiles** | Pokopia 3.0.0, Mario Tennis Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking), Mewgenics |
 | **This fork (hardware-tested)** | [Fire Emblem: Fortune's Weave](#fire-emblem-fortunes-weave-update-111) (Update 1.1.1), [Persona 3 Reload](#persona-3-reload-update-262144) (Update 262144) |
-| **This fork (early / experimental profiles)** | Orbitals, PRAGMATA, Resident Evil 7 biohazard Gold Edition, The Adventures of Elliot: The Millennium Tales |
+| **This fork (early / experimental profiles)** |  PRAGMATA |
 
 The desktop app shows experimental profiles by default. To hide them, choose
 **Settings > Experimental > Hidden**.
