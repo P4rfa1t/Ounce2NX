@@ -33,15 +33,21 @@ class P3RHotspotSwapTests(unittest.TestCase):
         groups = {}
         swaps = {}
         precedence = {
-            "4831dc58d11b7dd1": "@post:fast",
-            "44a60258fce4d0b2": "@gbuffer:fast",
+            "4831dc58d11b7dd1": ("@mblur:off", "@post:fast"),
+            "44a60258fce4d0b2": ("@mblur:off", "@gbuffer:fast"),
         }
         contact_post = {
             "044d32ed27dea51e", "08dc9fd2ed6a0ebc", "0d495619ba90aafb", "0dae808ab4c71044",
             "47881f7b5b71dd8a", "8cd85f038492bc45", "94fb779958f0876f", "9e955aedc6c1e056",
             "ac878e50ec57a577", "b45e21eae057cfcc", "dfe45db140cfcde7", "f9394b2088ffe9e5",
         }
-        precedence.update(dict.fromkeys(contact_post, "@post:fast"))
+        skinned_depth = {
+            "04d18ca5b34ea824", "087a500add2e4e45", "0e0644806d861d7a", "2fab5e8126d0266e",
+            "414c22eb9108d0ad", "89fb681767244949", "ac5eb5f839a75268", "b8e79518b771cd8d",
+            "c9f746e6c6823fcb", "def9c513f500197c",
+        }
+        precedence.update(dict.fromkeys(contact_post, ("@contact:off", "@post:fast")))
+        precedence.update(dict.fromkeys(skinned_depth, ("@skin:4bone", "@depth:fast")))
         ordered_options = {key: [] for key in precedence}
         for path in sorted((prepare.PROFILE / "patches").glob("*.ini")):
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -61,12 +67,10 @@ class P3RHotspotSwapTests(unittest.TestCase):
         self.assertEqual({o for o in defaults
                           if o.split(":")[0] in ("outline", "mblur", "depth", "pshadow")},
                          {"outline:game", "mblur:fast", "depth:fast", "pshadow:game"})
-        for key, fallback in precedence.items():
+        for key, (preferred, fallback) in precedence.items():
             with self.subTest(key=key):
-                group = "contact" if key in contact_post else "mblur"
-                off = f"@{group}:off"
-                self.assertEqual(ordered_options[key], [off, fallback])
-                for active, expected in (({off, fallback}, off), ({off}, off),
+                self.assertEqual(ordered_options[key], [preferred, fallback])
+                for active, expected in (({preferred, fallback}, preferred), ({preferred}, preferred),
                                          ({fallback}, fallback), (set(), None)):
                     first = next((option for option in ordered_options[key] if option in active), None)
                     self.assertEqual(first, expected)
@@ -77,7 +81,7 @@ class P3RHotspotSwapTests(unittest.TestCase):
         self.assertEqual(swaps["eae86558e1c629f7", "fast"], "c774412babf01a3e")
         self.assertEqual(swaps["eae86558e1c629f7", "off"], "5d9a15aa11bbb4ab")
         self.assertEqual(groups["eae86558e1c629f7"], "mblur")
-        self.assertEqual(list(groups.values()).count("depth"), 17)
+        self.assertEqual(list(groups.values()).count("depth"), 7)
         balanced = {d for _, _, _, d in prepare.swaps(balanced=True)}
         self.assertEqual(len(balanced), len(prepare.BALANCED))
         for key in ("b5e69936ea0d1a5f", "0b0dcd934d3ee178"):

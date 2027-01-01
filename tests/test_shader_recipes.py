@@ -274,6 +274,20 @@ class P3RSingleShaderTests(unittest.TestCase):
             self.assertEqual(caps.get(destination), cap)
         self.assertEqual(caps["e824c8d27747aad8"], 65)
 
+    def test_four_bone_swaps_take_precedence_over_fast_depth(self):
+        profile = load("recipe_profile", "scripts/o2n_profile.py")
+        with profile.public_profiles():
+            lines = [line for _, line in profile.lines(p3r.PROFILE, "262144")]
+        swaps = [line.split()[2:5] for line in lines if line.startswith("shader_swap = @")]
+        generated = {(key, dest): fn for key, _, fn, dest in p3r.swaps()}
+        for key in ("a65f40f71c693134", "baf892c53fdc5b9e", "89fb681767244949"):
+            match = [(opt, dest) for opt, original, dest in swaps if original == key]
+            self.assertEqual(match[0][0], "@skin:4bone")
+            self.assertIs(generated[key, match[0][1]], p3r.four_bone_skin)
+        self.assertIn(["@depth:fast", "89fb681767244949", "346bdaa93e87deff"], swaps)
+        self.assertIn("option = skin:game off Skinned vertices: Original (8-bone)", lines)
+        self.assertIn("option = skin:4bone on Skinned vertices: Fast (4-bone)", lines)
+
 
 if __name__ == "__main__":
     unittest.main()

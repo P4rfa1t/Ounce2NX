@@ -182,6 +182,41 @@ void main()
             with self.assertRaisesRegex(ValueError, "Unexpected translation"):
                 self.run_prepare(self.root / "changed")
 
+    def test_four_bone_shader_rebuilds_from_either_line_ending_without_cache(self):
+        self.cache.rename(self.root / "disabled-cache")
+        bone = "texelFetch(samplerBuffer(uvec2(floatBitsToUint(vp_c16.data[2].x), 0u))"
+        primary = [f"    temp_{i} = in_attr3.{lane};" for i, lane in enumerate("xyzw")]
+        primary += [f"    temp_{i + 4} = in_attr4.{lane};" for i, lane in enumerate("xyzw")]
+        primary += [f"    temp_{i + 8} = {bone}, temp_0).xyzw;" for i in range(12)]
+        secondary = [f"        temp_{i + 20} = in_attr{14 + attr}.{lane};"
+                     for attr in range(2) for i, lane in enumerate("xyzw", 4 * attr)]
+        secondary += [f"        temp_{i + 28} = {bone}, temp_20).xyzw;" for i in range(12)]
+        exports = ["    gl_Position = temp_8 * temp_4;", "    out_attr0 = in_attr5;"]
+        lines = ["void main()", "{", *primary, "    temp_40 = floatBitsToUint(vp_c3.data[0].x) > 4u;",
+                 "    if (!(!temp_40))", "    {", *secondary, "    }", *exports, "}"]
+        original = ("\n".join(lines) + "\n").encode()
+        optimized = prepare.four_bone_skin(lines)
+        replacement = ("\n".join(optimized) + "\n").encode()
+        self.assertEqual(optimized[-3:-1], exports)
+        self.assertEqual(replacement.count(b"texelFetch("), 12)
+        self.assertNotIn(b"in_attr14.", replacement)
+        self.assertNotIn(b"in_attr15.", replacement)
+        self.assertIn(b"temp_40 = false;", replacement)
+        self.assertIn(b"1.0 / max(skinSum, 1e-6)", replacement)
+        self.assertIn(b": vec4(1.0, 0.0, 0.0, 0.0)", replacement)
+        for i, lane in enumerate("xyzw", 4):
+            self.assertIn(f"    temp_{i} = skinWeights.{lane};", optimized)
+        destination = prepare.digest(replacement)
+        rule = (self.key, prepare.digest(original), prepare.four_bone_skin, destination)
+        with mock.patch.object(prepare, "swaps", return_value=[rule]):
+            for ending in (b"\n", b"\r\n"):
+                with self.subTest(ending=ending):
+                    path = self.folder / (self.key + ".glsl.gz")
+                    path.write_bytes(gzip.compress(original.replace(b"\n", ending)))
+                    out = self.root / ending.hex()
+                    self.run_prepare(out)
+                    self.assertEqual((out / (destination + ".glsl")).read_bytes(), replacement)
+
 
 class AmbientOcclusionOptionTests(unittest.TestCase):
     def test_opt_in_off_keeps_fast_default_and_uses_unoccluded_output(self):

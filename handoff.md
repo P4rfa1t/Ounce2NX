@@ -1,5 +1,36 @@
 # Ounce2NX development handoff
 
+## 2027-01-01 · Runtime & P3R Wave 10
+
+- FG corrects 45 Hz flip timing using observed buffer release, uses a bounded
+  GPU-time EMA for admission, and keeps resolution recovery headroom during
+  FG bypass.
+- Generic `shader_skip` suppresses eligible draws during replay. P3R
+  `@mblur:off` skips three skinned velocity draws and retains their off-screen
+  swaps as fallback. `skin:4bone` takes precedence over `depth:fast` on their
+  10 shared skinned depth keys. `34-lod-bias.ini` adds four `lod:1` patches
+  for version 262144.
+- `write-ini` emitted 97 skin swaps, four LOD patches, and three motion blur
+  skips with their fallback swaps. The 87 skin modules bring `shaders.fix.pack`
+  to 6,508 entries. Raw SHA-256
+  `045fb22f36c5cf2923088efb929793585e1fb240612d95cd9e5c49a322fbd215`.
+  `shaders.fix.wave10.z.pack` SHA-256
+  `8d2bc8edad422b917fe31c48c1a1d847c07cb56350d5779f989eb554f0024bf8`.
+- The clean Docker build used `uam-kind=o2n` and finished with zero warnings
+  or errors. The ELF and NSO agree on GNU Build ID
+  `5b400e76bf87f3a8a0066fccc82311fa5190332c`. The runtime link map passed the
+  license check for all 11 libraries.
+- `build/o2n-game.nso` is 3,174,253 B, SHA-256
+  `ebb072d00507a9d9098d4269c11046ad45ceefc40c75b2693771c75b141bf683`.
+  `build/games/Persona 3 Reload.nsp` is 3,336,408 B, SHA-256
+  `a78a79949a0c0251a2a68f803fe455e398f40a804df234c90905c75f36b295a6`.
+  The publication record matches both files. Switch hardware verification
+  is pending.
+- Strict GCC C11 passed all 108 tests, including the four Wave 10 suites.
+  The two Memory Lab tests passed on rerun from the full checkout. Windows
+  Python discovery ran 573 tests with 561 passes, 12 skips, and zero failures
+  or errors. The translation, byte, diff, and public-tree checks passed.
+
 ## 2027-01-01 · Persona 3 Reload Issue #36 clean rebuild
 
 - All 16 remaining swaps accept the public translator's native load layout

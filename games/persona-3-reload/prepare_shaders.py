@@ -3395,7 +3395,7 @@ def sink_skin_loads(source, *, aliases):
     return [line for i, old in enumerate(source) for line in (*at.get(i, ()), *((old,) if i not in moved else ()))]
 
 
-def sequential_skin_rows(source):
+def sequential_skin_rows(source, *, required=True):
     """Treat every scope, branch, call and unrecognized write as a barrier."""
     scalars = set()
     vectors = set()
@@ -3410,9 +3410,54 @@ def sequential_skin_rows(source):
         result.append(line)
         start = i + 1
     result.extend(sequential_skin_block(source[start:], start, scalars, vectors))
-    if result == source:
+    if required and result == source:
         raise ValueError("Missing supported matrix-row skinning")
     return result
+
+
+def four_bone_skin(source):
+    """Remove the second influence block while keeping the vertex exports."""
+    condition = "floatBitsToUint(vp_c3.data[0].x) > 4u"
+    primary = source.copy()
+    guard = f"    if (!(!({condition})))"
+    for i, line in enumerate(source):
+        match = SHADER_ASSIGN.fullmatch(line)
+        if match and match[1] == "    " and match[3] == condition:
+            # The translated shader can use the same flag to seed the
+            # four-influence path before it reaches the extra influence block.
+            guard = f"    if (!(!{match[2]}))"
+            primary[i] = f"    {match[2]} = false;"
+            break
+    if source.count(guard) != 1:
+        raise ValueError("Missing eight-influence skinning guard")
+    start = source.index(guard)
+    end = source.index("    }", start)
+    secondary = source[start + 2:end]
+    del primary[start:end + 1]
+    weights = [i for i, line in enumerate(primary)
+               if re.fullmatch(r"    temp_\d+ = in_attr4\.[xyzw];", line)]
+    indices = [i for i, line in enumerate(primary)
+               if re.fullmatch(r"    temp_\d+ = in_attr3\.[xyzw];", line)]
+    fetches = [m for m in map(SHADER_ASSIGN.fullmatch, secondary)
+               if m and SKIN_FETCH.fullmatch(m[3])]
+    if (source[start + 1] != "    {" or source[end + 1:end + 2] == ["    else"] or len(weights) != 4 or
+            {primary[i][-2] for i in weights} != set("xyzw") or
+            len(indices) != 4 or len(fetches) != 12 or
+            any(not SHADER_ASSIGN.fullmatch(line) for line in secondary) or
+            any(re.search(r"\bin_attr1[45]\.", line) for line in primary)):
+        raise ValueError("Unexpected eight-influence skinning layout")
+
+    # A zero primary sum still uses the first primary bone. This avoids a
+    # zero transform even when all nonzero weights were in the dropped set.
+    for i in weights:
+        primary[i] = primary[i].replace("in_attr4.", "skinWeights.")
+    first = min(indices[0], weights[0])
+    primary[first:first] = [
+        "    precise float skinSum = in_attr4.x + in_attr4.y + in_attr4.z + in_attr4.w;",
+        "    precise vec4 skinWeights = skinSum >= 1e-6",
+        "        ? in_attr4 * (1.0 / max(skinSum, 1e-6)) : vec4(1.0, 0.0, 0.0, 0.0);",
+    ]
+    return sequential_skin_rows(primary, required=False)
 
 
 def wave5_shadow_skin(source):
@@ -6614,6 +6659,7 @@ NATIVE_SWAP_PINS = {
 
 def swaps(delta_only=False, balanced=False):
     """Use the profile as the sole authority for destination hashes."""
+    skin_pins = None
     for path in sorted((PROFILE / "patches").glob("*.ini")):
         if "37" <= path.name[:2] <= "45":
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -6625,6 +6671,12 @@ def swaps(delta_only=False, balanced=False):
                         expected, transform = GBUFFER_DELTA[key]
                     elif delta_only:
                         continue
+                    elif option == "@skin:4bone":
+                        if skin_pins is None:
+                            skin_pins = {key: spec[0] for key, spec in stock_specs().items()}
+                            # This sibling has no original-key override in stock.tsv.
+                            skin_pins["2c9526e9d88643ec"] = "358b02bc0b42adb7"
+                        expected, transform = skin_pins[key], four_bone_skin
                     else:
                         expected, transform = RULES[key, option]
                     yield key, expected, transform, destination
@@ -6660,12 +6712,17 @@ STOCK_TRANSFORMS = {
 }
 
 
-def prepare_stock(folder, out, keys):
-    """Reproduce verified original-key entries from the pinned translations."""
+def stock_specs():
     specs = {}
     for line in (PROFILE / "stock.tsv").read_text(encoding="ascii").splitlines():
         key, expected, target, transform, _ = line.split()
         specs[key] = expected, target, STOCK_TRANSFORMS[transform]
+    return specs
+
+
+def prepare_stock(folder, out, keys):
+    """Reproduce verified original-key entries from the pinned translations."""
+    specs = stock_specs()
     keys = keys or sorted(specs)
     generated = {}
     for key in keys:
