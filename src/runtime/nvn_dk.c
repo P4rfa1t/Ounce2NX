@@ -34541,15 +34541,6 @@ static uint32_t g_fg_in_at;
    at pp_add; 0: none), when g_fg_ui_set; else present_fg takes it. */
 static uint32_t g_fg_ui_at;
 static bool g_fg_ui_set;
-static uint64_t g_sgt_native_ns;
-static void fg_native_present(uint32_t qslot, bool eligible);
-
-static void fg_clear_live_budget(void)
-{
-    if (g_o2n_gfx.live_fg_budget) {
-        __atomic_store_n(&g_sgt_ns, g_sgt_native_ns, __ATOMIC_RELEASE);
-    }
-}
 
 /* k for a present of this interval that gets frames generated, else 0:
    2 to O2N_FGS_K_MAX, above the step (o2n_fgs_k). 0 while the game's CPU
@@ -34563,31 +34554,6 @@ static uint32_t fg_k(int32_t interval, uint32_t hold)
     return o2n_fg_on() && !o2n_fg_paused() && g_nvn_present_game && !hold
                ? o2n_fgs_k(interval, o2n_fg_step(interval > 0 ? (uint32_t)interval : 0u))
                : 0;
-}
-
-/* Decide in the game queue's order, before a pending present can signal
-   its ready fence. Interval-1 fill is planned at display time as before. */
-static O2nFgTier fg_admit_present(uint32_t qslot, int32_t interval, uint32_t hold,
-                                  uint32_t ui, uint32_t *k)
-{
-    *k = fg_k(interval, hold);
-    if (*k && o2n_fg_ui_plain(ui, true)) {
-        *k = 0;
-    }
-    if (!o2n_fg_on() || !g_nvn_present_game) {
-        return O2N_FGS_DEFAULT;
-    }
-    bool eligible = interval == 2 && *k == 2u;
-    if (eligible) {
-        o2n_fg_admission_poll();
-    }
-    fg_native_present(qslot, eligible);
-    O2nFgTier tier = o2n_fg_admit(eligible);
-    if (tier == O2N_FGS_BYPASS) {
-        *k = 0;
-        fg_clear_live_budget();
-    }
-    return tier;
 }
 
 /* The game queue's fence after the work queued so far, its tiled cache
@@ -34944,19 +34910,24 @@ static bool fg_setup(const DkImageRect *sr)
    is then k when later stages follow, else 0, and *fg_slots those later
    stages' slots (present_fg). */
 static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t stall_ms,
-                          uint32_t hold, uint32_t k, O2nFgTier tier, uint32_t *tslot_out,
-                          bool *copied, uint32_t *fg_out, uint32_t *fg_slots)
+                          uint32_t hold, uint32_t *tslot_out, bool *copied, uint32_t *fg_out,
+                          uint32_t *fg_slots)
 {
     *fg_out = 0;
     *fg_slots = 0;
+    uint32_t k = stall_ms ? 0 : fg_k(w->shown_interval, hold);
     /* Interval 1: how many refreshes this one fills, asked once a present
        (also while it is 1: it says when frames are needed). */
     if (!stall_ms && !hold && w->shown_interval == 1 && g_nvn_present_game && o2n_fg_on() &&
         !o2n_fg_paused()) {
         k = fg_k(o2n_fg_fill(1), 0);
-        if (k && o2n_fg_ui_plain(g_fg_ui_set ? g_fg_ui_at : o2n_fg_ui_peek(), true)) {
-            k = 0;
-        }
+    }
+    /* frame_generation_ui: a frame without a copy of the picture (none of
+       the listed shaders ran: a map or menu drawn another way, whose UI no
+       mask finds) is shown as the game drew it, without made frames; the
+       next one with them starts again (o2n_fg_plain below). */
+    if (k && o2n_fg_ui_plain(g_fg_ui_set ? g_fg_ui_at : o2n_fg_ui_peek(), true)) {
+        k = 0;
     }
     if (k) {
         uint32_t ts = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
@@ -34964,7 +34935,6 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         if (ft && ft->ok) {
             DkImageRect sr = present_src(w, ft);
             if (fg_setup(&sr)) {
-                o2n_fg_latch(tier);
                 g_sc_int_n[k < 4 ? k : 4]++;
                 *fg_slots = present_fg(q, w, ft, &sr, k);
                 *fg_out = *fg_slots ? k : 0;
@@ -34976,11 +34946,7 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         }
     }
     if (!stall_ms) {
-        o2n_fg_latch(tier);
         o2n_fg_plain(); /* the stall present shows the last picture again */
-        if (!o2n_fg_reserve_us(O2N_FGS_BUDGET_US)) {
-            fg_clear_live_budget();
-        }
     }
     /* nvnWindowSetPresentInterval takes effect at the next present. A
        present that ends k gated frames stays up for k refreshes, or the
@@ -35219,8 +35185,7 @@ static void present_crop(const NvnCall *c, int32_t crop[4])
    had at its present. *fg_out: k when frame generation's later stages
    follow, *fg_slots their slots (present_frame). */
 static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int32_t crop[4],
-                        int32_t interval, uint32_t k, O2nFgTier tier,
-                        uint32_t *fg_out, uint32_t *fg_slots)
+                        int32_t interval, uint32_t *fg_out, uint32_t *fg_slots)
 {
     *fg_out = 0;
     *fg_slots = 0;
@@ -35233,7 +35198,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     w->shown_interval = interval;
     uint32_t tslot;
     bool copied;
-    present_frame(q, w, idx, 0, g_present_group, k, tier, &tslot, &copied, fg_out, fg_slots);
+    present_frame(q, w, idx, 0, g_present_group, &tslot, &copied, fg_out, fg_slots);
     w->presents++;
     g_shown_gen++;
     bisect_tick(w->presents);
@@ -35331,8 +35296,6 @@ typedef struct {
        present interval they are made for. Holds for the active plan are
        latched in nvn_fg.c, like the generated images and their places. */
     uint8_t stage, stages, shown, k;
-    uint8_t fg_planned_k;
-    O2nFgTier fg_tier;
     bool fg_ready_set;
     DkFence fg_ready; /* the game queue's fence after its frame, in queue order (pp_add) */
     uint32_t fg_in;   /* its input slot (fg_ready_signal) */
@@ -35647,10 +35610,7 @@ static bool pp_add(const NvnCall *c)
     /* The copy taken for this frame, in queue order: later frames' come
        before this present runs. */
     pp->fg_ui = o2n_fg_ui_take();
-    uint32_t planned_k;
-    pp->fg_tier = fg_admit_present(q, pp->interval, pp->group, pp->fg_ui, &planned_k);
-    pp->fg_planned_k = (uint8_t)planned_k;
-    if (planned_k) {
+    if (fg_k(pp->interval, pp->group) && !o2n_fg_ui_plain(pp->fg_ui, false)) {
         fg_ready_signal(&g_nvn.queues[q - 1], &pp->fg_ready, &pp->fg_in);
         pp->fg_ready_set = true;
     }
@@ -35720,7 +35680,7 @@ static void pp_run(void)
     g_fg_ui_at = pp.fg_ui;
     g_fg_ui_set = true;
     uint32_t k = 0, slots = 0;
-    (void)present(pp.q, pp.w, pp.idx, pp.crop, pp.interval, pp.fg_planned_k, pp.fg_tier, &k, &slots);
+    (void)present(pp.q, pp.w, pp.idx, pp.crop, pp.interval, &k, &slots);
     g_fg_ready_at = NULL;
     g_fg_in_at = 0u;
     g_fg_ui_at = 0u;
@@ -35870,8 +35830,7 @@ void o2n_nvn_idle(void)
     }
     uint32_t tslot, fg, fg_slots;
     bool copied;
-    present_frame(q, w, g_ovl.last_idx, since / 1000000ull ? since / 1000000ull : 1, 0, 0,
-                  O2N_FGS_DEFAULT, &tslot,
+    present_frame(q, w, g_ovl.last_idx, since / 1000000ull ? since / 1000000ull : 1, 0, &tslot,
                   &copied, &fg, &fg_slots);
     GUARD_END(&g);
     g_ovl.stall_presents++;
@@ -36633,27 +36592,6 @@ static bool fp_queue(const NvnQueueHost *q)
     return q && g_fp.cpu && (uint32_t)(q - g_nvn.queues) + 1 == g_fp.q;
 }
 
-/* Admission reads the existing submit timestamps as soon as they are
-   ready. A queued guest present can reach this boundary before fp_present
-   closes its pacing slot. Ranges can share or cross those slots. */
-#define FG_NATIVE_SAMPLES 8u
-#define FG_NATIVE_LAG 4u
-typedef struct {
-    uint64_t frame;
-    uint32_t mark, missing;
-} FgNativePoint;
-
-typedef struct {
-    FgNativePoint lo, hi;
-    uint32_t generation;
-} FgNativeSample;
-
-static struct {
-    FgNativePoint last;
-    FgNativeSample pending[FG_NATIVE_SAMPLES];
-    uint32_t queue, missing, head, tail;
-} g_fg_native;
-
 static void fp_transfer(NvnQueueHost *q, unsigned kind, uint64_t bytes)
 {
     if (g_o2n_gfx.diagnostics && fp_queue(q)) {
@@ -36975,12 +36913,10 @@ static bool fp_mark(NvnQueueHost *q, uint32_t kind)
             g_runs.lost = true; /* aborted replay */
             g_run_active = FP_IDLE;
         }
-        g_fg_native.missing += g_fp.open; /* the previous submit faulted */
         g_fp.open = false;
         g_fp.over = false;
         if (f->marks + 2 > g_fp.cap) {
             g_fp.w.untimed++;
-            g_fg_native.missing++;
             return false;
         }
         g_fp.open = true;
@@ -41677,91 +41613,6 @@ static uint64_t fp_gpu_us(uint64_t ticks)
     return g_fp.tpm ? ticks * 1000u / g_fp.tpm : 0;
 }
 
-/* False means the last endpoint has not reached memory yet. A completed
-   sample is accepted only with every submit paired and ordered. */
-static bool fg_native_read(const FgNativeSample *s, uint32_t *us)
-{
-    *us = 0;
-    if (g_fp.frame - s->lo.frame >= FP_RING || s->lo.missing != s->hi.missing) {
-        return true;
-    }
-    uint64_t last = 0, start = 0, ticks = 0;
-    for (uint64_t frame = s->lo.frame; frame <= s->hi.frame; frame++) {
-        uint32_t ring = (uint32_t)(frame % FP_RING);
-        const FpFrame *f = &g_fp.f[ring];
-        uint32_t lo = frame == s->lo.frame ? s->lo.mark : 0;
-        uint32_t hi = frame == s->hi.frame ? s->hi.mark : f->marks;
-        if (f->no != frame || hi > f->marks || lo > hi) {
-            return true;
-        }
-        const volatile FpMark *m = g_fp.cpu + ring * g_fp.cap;
-        if (lo < hi && !m[hi - 1u].ts) {
-            return false;
-        }
-        for (uint32_t i = lo; i < hi; i++) {
-            uint8_t kind = g_fp.kind[ring][i];
-            if (kind != O2N_PT_SUBMIT_START && kind != O2N_PT_SUBMIT_END) {
-                continue;
-            }
-            uint64_t t = m[i].ts;
-            if (!t || t < last || (kind == O2N_PT_SUBMIT_START) == (start != 0)) {
-                return true;
-            }
-            last = t;
-            if (kind == O2N_PT_SUBMIT_START) {
-                start = t;
-            } else {
-                ticks += t - start;
-                start = 0;
-            }
-        }
-    }
-    if (!start) {
-        uint64_t native = o2n_gpu_ticks_to_ns(ticks) / 1000u;
-        *us = native > UINT32_MAX ? UINT32_MAX : (uint32_t)native;
-    }
-    return true;
-}
-
-static void fg_native_present(uint32_t qslot, bool eligible)
-{
-    static uint64_t load_of, native_load;
-    FgNativePoint now = {g_fp.frame, fp_cur()->marks, g_fg_native.missing};
-    bool valid = g_fp.cpu && g_fp.q == qslot && !g_fb_run;
-    uint32_t generation = o2n_fg_admission_generation();
-    if (!eligible || !valid || g_fg_native.queue != qslot) {
-        g_fg_native.head = g_fg_native.tail = 0;
-        o2n_fg_native_sample(generation, 0);
-    } else {
-        uint32_t n = g_fg_native.head++;
-        g_fg_native.pending[n % FG_NATIVE_SAMPLES] =
-            (FgNativeSample){g_fg_native.last, now, generation};
-        while (g_fg_native.tail != g_fg_native.head) {
-            uint32_t tail = g_fg_native.tail;
-            const FgNativeSample *s = &g_fg_native.pending[tail % FG_NATIVE_SAMPLES];
-            uint32_t us = 0;
-            if (n - tail < FG_NATIVE_LAG && !fg_native_read(s, &us)) {
-                break;
-            }
-            o2n_fg_native_sample(s->generation, us);
-            g_fg_native.tail++;
-        }
-    }
-    g_fg_native.queue = valid ? qslot : 0;
-    g_fg_native.last = now;
-
-    /* Admission may republish the previous load before this present runs.
-       Use its charged value during recovery, retaining the native estimate
-       until sgt_note publishes a new sample. */
-    uint64_t of = __atomic_load_n(&g_sgt_of, __ATOMIC_RELAXED);
-    if (of != load_of) {
-        load_of = of;
-        native_load = g_sgt_native_ns;
-    }
-    g_sgt_native_ns = eligible && o2n_fg_bypass_recovery()
-                          ? __atomic_load_n(&g_sgt_ns, __ATOMIC_RELAXED) : native_load;
-}
-
 /* Frame generation's GPU time in the gap before a timed frame (fg_ticks),
    for the game's own resolution controller (scene_size framegen.lo/hi): an
    average over about 4 frames, so one frame's timing does not move the
@@ -41812,8 +41663,6 @@ static void sgt_note(uint64_t r, uint64_t gpu_us, uint64_t took_us, uint64_t set
     g_sgt.reserve_us += reserve;
     g_sgt.rest_us += rest;
     uint64_t ns = o2n_live_normalize(load_us, fps, g_sgt_aim);
-    uint64_t native_reserve = o2n_live_reserve(budget_us, rest, 0);
-    g_sgt_native_ns = o2n_live_normalize(gpu_us + native_reserve, fps, g_sgt_aim);
     __atomic_store_n(&g_sgt_rate, fps, __ATOMIC_RELAXED);
     __atomic_store_n(&g_sgt_ns, ns, __ATOMIC_RELEASE);
     __atomic_store_n(&g_sgt_of, r, __ATOMIC_RELEASE);
@@ -45642,13 +45491,9 @@ static uint32_t service_call(NvnCall *c)
         int32_t crop[4];
         present_crop(c, crop);
         uint32_t k = 0, slots = 0;
-        uint32_t planned_k = 0;
-        int32_t interval = (int32_t)(uint32_t)(c->a[2] >> 32);
-        O2nFgTier tier = qok ? fg_admit_present(q, interval, g_present_group,
-                                               o2n_fg_ui_peek(), &planned_k) : O2N_FGS_DEFAULT;
         r = qok && c->a[1] && c->a[1] <= NVN_MAX_WINDOWS
                 ? present(q, (uint32_t)c->a[1], (uint32_t)c->a[2], crop,
-                          interval, planned_k, tier, &k, &slots)
+                          (int32_t)(uint32_t)(c->a[2] >> 32), &k, &slots)
                 : k_fail;
         if (k) {
             pp_stages(q, (uint32_t)c->a[1], k, slots);

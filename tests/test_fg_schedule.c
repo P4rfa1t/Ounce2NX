@@ -7,14 +7,14 @@
 static void check_fixed45(void)
 {
     for (uint32_t k = 2; k <= O2N_FGS_K_MAX; k++) {
-        uint32_t phase = O2N_FGS_45_START, picture_phase = phase;
+        uint32_t phase = o2n_fgs_start45(false), picture_phase = phase;
         uint32_t pictures = 0, refreshes = 0;
         int32_t last_delayed = -1, last_immediate = -1;
         for (uint32_t i = 0; i < 1200u; i++) {
             uint8_t holds[O2N_FGS_K_MAX];
             uint32_t mask = o2n_fgs_plan45(&phase, k, holds);
             assert(mask && !(mask >> k));
-            assert(phase == (O2N_FGS_45_START + (i + 1u) * k) % 4u);
+            assert(phase == (o2n_fgs_start45(false) + (i + 1u) * k) % 4u);
             if (k == 2u) {
                 assert(mask == (i % 2u ? 2u : 3u)); /* real every input, one generated per pair of inputs */
             }
@@ -50,7 +50,7 @@ static void check_fixed45(void)
         }
     }
     /* Mixed intervals and a restart after a frame shown alone. */
-    uint32_t phase = O2N_FGS_45_START, pictures = 0, refreshes = 0;
+    uint32_t phase = o2n_fgs_start45(false), pictures = 0, refreshes = 0;
     for (uint32_t i = 0; i < 1200u; i++) {
         uint8_t holds[O2N_FGS_K_MAX];
         uint32_t k = 2u + i % 3u;
@@ -61,7 +61,7 @@ static void check_fixed45(void)
         }
     }
     assert(refreshes == 3600u && pictures == 2700u);
-    phase = O2N_FGS_45_START;
+    phase = o2n_fgs_start45(false);
     uint8_t holds[O2N_FGS_K_MAX];
     assert(o2n_fgs_plan45(&phase, 4u, holds) == 11u);
     assert(holds[0] == 1u && holds[1] == 2u && holds[3] == 1u);
@@ -152,131 +152,11 @@ static void check_fill45(void)
     assert(f.base == 1u);
 }
 
-static void check_admission(void)
-{
-    O2nFgAdmission a = {.tier = O2N_FGS_60};
-    o2n_fgs_cost(&a, 1200, 2400);
-    assert(o2n_fgs_cost_us(&a, O2N_FGS_60) == 3600);
-    assert(o2n_fgs_cost_us(&a, O2N_FGS_45) == 2400);
-    assert(!o2n_fgs_cost_us(&a, O2N_FGS_BYPASS));
-
-    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 28000);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 29700);
-    assert(a.tier == O2N_FGS_60 && a.gpu_us == 28425);
-    for (unsigned i = 0; i < 16u && a.tier == O2N_FGS_60; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 29700);
-    }
-    assert(a.tier == O2N_FGS_45);
-    uint32_t half = a.generation;
-    for (unsigned i = 0; i < 16u; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, half, 29700);
-    }
-    assert(a.tier == O2N_FGS_45);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 34700);
-    assert(a.tier == O2N_FGS_45);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, half, 34700);
-    assert(a.tier == O2N_FGS_BYPASS);
-    uint32_t bypass = a.generation;
-    uint32_t old_gpu = a.gpu_us;
-    for (unsigned i = 0; i < O2N_FGS_HEALTHY_FRAMES; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, half, 18000);
-    }
-    assert(!a.healthy && a.gpu_us == old_gpu);
-    for (unsigned i = 0; i < 16u && !a.healthy; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 28500);
-    }
-    assert(a.healthy == 1 && !a.healthy60);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 0);
-    assert(!a.healthy && !a.healthy60 && !a.over_native);
-    for (unsigned i = 1; i < O2N_FGS_HEALTHY_FRAMES; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 28500);
-        assert(a.tier == O2N_FGS_BYPASS);
-    }
-    o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 28500);
-    assert(a.tier == O2N_FGS_45 && a.push_us == 1200 && a.generate_us == 2400);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, a.generation, 45001);
-    assert(a.tier == O2N_FGS_BYPASS && a.gpu_us < O2N_FGS_BUDGET_US);
-    bypass = a.generation;
-    for (unsigned i = 0; i < 16u && !a.healthy60; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 25000);
-    }
-    assert(a.healthy60 == 1);
-    for (unsigned i = 1; i < O2N_FGS_HEALTHY_FRAMES; i++) {
-        assert(a.tier == O2N_FGS_BYPASS);
-        o2n_fgs_sample(&a, O2N_FGS_60, true, bypass, 25000);
-    }
-    assert(a.tier == O2N_FGS_60);
-
-    O2nFgAdmission fixed = {0};
-    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, 35000);
-    assert(fixed.tier == O2N_FGS_DEFAULT);
-    o2n_fgs_sample(&fixed, O2N_FGS_45, false, 0, 35000);
-    assert(fixed.tier == O2N_FGS_BYPASS);
-    bypass = fixed.generation;
-    for (unsigned i = 0; i < 24u && fixed.tier == O2N_FGS_BYPASS; i++) {
-        o2n_fgs_sample(&fixed, O2N_FGS_45, false, bypass, 8000);
-    }
-    assert(fixed.tier == O2N_FGS_45);
-
-    a = (O2nFgAdmission){.tier = O2N_FGS_45, .gpu_us = 29000, .push_us = 1200,
-                        .generate_us = 2400};
-    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 33000);
-    assert(a.tier == O2N_FGS_45);
-    for (unsigned i = 0; i < 16u && a.tier == O2N_FGS_45; i++) {
-        o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 33000);
-    }
-    assert(a.tier == O2N_FGS_BYPASS && a.gpu_us < O2N_FGS_BUDGET_US);
-}
-
-static void check_first_misses(void)
-{
-    O2nFgAdmission a = {0};
-    uint32_t first = o2n_fgs_pair(&a);
-    o2n_fgs_first_miss(&a, first);
-    o2n_fgs_first_miss(&a, first);
-    assert(a.tier == O2N_FGS_DEFAULT);
-    for (unsigned i = 0; i < 2; i++) {
-        (void)o2n_fgs_pair(&a);
-    }
-    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a)); /* first and fourth */
-    assert(a.tier == O2N_FGS_BYPASS);
-
-    a = (O2nFgAdmission){0};
-    first = o2n_fgs_pair(&a);
-    o2n_fgs_first_miss(&a, first);
-    for (unsigned i = 0; i < 3; i++) {
-        (void)o2n_fgs_pair(&a);
-    }
-    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a)); /* first and fifth */
-    o2n_fgs_first_miss(&a, first);          /* stale completion */
-    assert(a.tier == O2N_FGS_DEFAULT);
-    o2n_fgs_first_miss(&a, 0);              /* a picture outside a pair */
-    assert(a.tier == O2N_FGS_DEFAULT);
-    o2n_fgs_first_miss(&a, a.pair - 1);
-    assert(a.tier == O2N_FGS_BYPASS);
-
-    a = (O2nFgAdmission){.tier = O2N_FGS_60, .push_us = 1200, .generate_us = 2400};
-    first = o2n_fgs_pair(&a);
-    o2n_fgs_first_miss(&a, first);
-    o2n_fgs_sample(&a, O2N_FGS_60, true, 0, 29700);
-    assert(a.tier == O2N_FGS_45 && !a.miss_pair);
-    for (unsigned i = 0; i < O2N_FGS_GRACE_PAIRS; i++) {
-        assert(!o2n_fgs_pair(&a));
-        o2n_fgs_first_miss(&a, a.pair);
-    }
-    o2n_fgs_first_miss(&a, first);
-    assert(!a.miss_pair);
-    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a));
-    assert(a.tier == O2N_FGS_45);
-    o2n_fgs_first_miss(&a, o2n_fgs_pair(&a));
-    assert(a.tier == O2N_FGS_BYPASS);
-}
-
 static void check_45_deadlines(void)
 {
     const uint64_t p = O2N_FGD_PERIOD_NS, t = 1000000000ull;
     O2nFgDisplay d = {0};
-    uint32_t phase = O2N_FGS_45_START;
+    uint32_t phase = o2n_fgs_start45(false);
     uint8_t holds[O2N_FGS_K_MAX];
     o2n_fgd_edge(&d, t);
     o2n_fgd_picture(&d, t - 5000000u, t - 2000000u, 2u, O2N_FGD_OWN);
@@ -302,19 +182,63 @@ static void check_45_deadlines(void)
     assert(o2n_fgs_plan45(&phase, 2u, holds) == 3u);
     o2n_fgd_picture(&d, due - 1000000u, due + 1000000u, holds[0], O2N_FGD_FIRST);
     assert(d.repeats == 1u && d.gpu_late == 1u);
-    assert(o2n_fgs_gpu_miss(due, due - 1000000u, due + 1u, due + 2u, due + 1000000u));
-    assert(o2n_fgs_gpu_miss(due, due - 2000000u, due - 3000000u,
-                            due - 3000000u, due + 1000000u));
-    assert(!o2n_fgs_gpu_miss(due, due - 9000000u, due - 10000000u,
-                             due + 1u, due + 2000000u));
-    assert(!o2n_fgs_gpu_miss(due, due + 1u, due - 1000000u, due, due + 2000000u));
-    assert(!o2n_fgs_gpu_miss(due, due - 1u, 0, 0, due + 1u));
+}
+
+/* With delay the previous original is in slot 0, not slot k-1. Count
+   the sends and actual interpolation work, including pairs with no work. */
+static void check_endpoints45(void)
+{
+    for (unsigned delay = 0; delay < 2; delay++) {
+        for (unsigned k = 2; k <= 4; k++) {
+            uint32_t phase = o2n_fgs_start45(delay);
+            unsigned originals = 0, generated = 0, refreshes = 0;
+            for (unsigned i = 0; i < 120; i++) {
+                uint8_t holds[O2N_FGS_K_MAX];
+                uint32_t mask = o2n_fgs_plan45(&phase, k, holds);
+                unsigned original = delay ? 0 : k - 1;
+                if (k != 3) {
+                    assert(mask & (1u << original));
+                }
+                for (unsigned j = 0; j < k; j++) {
+                    if (!(mask & (1u << j))) {
+                        assert(!holds[j]);
+                        continue;
+                    }
+                    assert(refreshes == i * k + j);
+                    originals += j == original;
+                    generated += j != original;
+                    refreshes += holds[j];
+                }
+            }
+            assert(originals == (k == 3 ? 90u : 120u));
+            assert(refreshes == 120 * k && (generated + originals) * 4 == refreshes * 3);
+            assert(k != 2 || generated == 60);
+        }
+    }
+}
+
+/* The interval is the game's declared swap interval, not its measured
+   GPU time. Fixed 60 never drops a selected slot to meet a time budget. */
+static void check_upstream_targets(void)
+{
+    for (int32_t k = 0; k <= 5; k++) {
+        bool valid = k >= 2 && k <= 4;
+        assert(o2n_fgs_k(k, o2n_fgs_step(60)) == (valid ? (uint32_t)k : 0));
+        assert(o2n_fgs_k(k, o2n_fgs_step(30)) == (valid && k > 2 ? (uint32_t)k : 0));
+        if (!valid) continue;
+        for (unsigned phase = 0; phase < 2; phase++) {
+            assert(o2n_fgs_slots(phase, k, o2n_fgs_step(60)) == (1u << k) - 1u);
+            assert(o2n_fgs_step_auto(k) == (k == 2 ? 1u : 2u));
+            assert(o2n_fgs_slots_auto(phase, k) ==
+                   (k == 2 ? (phase ? 3u : 2u) : o2n_fgs_slots(phase, k, 2)));
+        }
+    }
 }
 
 int main(void)
 {
-    check_admission();
-    check_first_misses();
+    check_upstream_targets();
+    check_endpoints45();
     check_45_deadlines();
     assert(o2n_fg_memory_delta_kib(4096, 1024) == -3);
     assert(o2n_fg_memory_delta_kib(1024, 4096) == 3);

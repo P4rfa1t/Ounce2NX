@@ -85,55 +85,52 @@ static void fg_budget(void)
     o2n_live_fg_gpu(&f, 3000);
     o2n_live_fg_gpu(&f, 7000);
     assert(f.gpu_us == 4000);
-    assert(!o2n_live_fg_reserve(&f, budget, false, true, false, 0));
-    assert(!o2n_live_fg_reserve(&f, budget, true, false, false, 0));
-    assert(!o2n_live_fg_reserve(&f, budget, true, true, true, 0));
-    uint64_t base = o2n_live_fg_reserve(&f, budget, true, true, false, 0);
+    assert(!o2n_live_fg_reserve(&f, budget, false, true, false));
+    assert(!o2n_live_fg_reserve(&f, budget, true, false, false));
+    assert(!o2n_live_fg_reserve(&f, budget, true, true, true));
+    uint64_t base = o2n_live_fg_reserve(&f, budget, true, true, false);
     f.bypassed = true;
     o2n_live_fg_gpu(&f, f.gpu_us);
-    uint64_t bypass_reserve = o2n_live_fg_reserve(&f, budget, true, true, false, 0);
+    uint64_t bypass_reserve = o2n_live_fg_reserve(&f, budget, true, true, false);
     assert(!bypass_reserve && o2n_live_reserve(budget, 1200, bypass_reserve) == 1200);
-    assert(o2n_live_fg_reserve(&f, budget, true, true, false, 4200) == 4200);
-    assert(o2n_live_fg_reserve(&f, budget, true, true, false, 10000) == budget / 4);
-    assert(!o2n_live_fg_reserve(&f, budget, true, true, true, 4200));
     f.bypassed = false;
-    assert(o2n_live_fg_reserve(&f, budget, true, true, false, 0) == base);
+    assert(o2n_live_fg_reserve(&f, budget, true, true, false) == base);
     assert(base == 4000);
     assert(o2n_live_reserve(budget, 2000, base) == base);
     assert(o2n_live_reserve(budget, 4000, 2500) == 4000);
     assert(o2n_live_reserve(budget, 4000, 0) == 4000);
     O2nLiveFg sent = f;
     o2n_live_fg_present(&sent, true, false);
-    uint64_t partial = o2n_live_fg_reserve(&sent, budget, true, true, false, 0);
+    uint64_t partial = o2n_live_fg_reserve(&sent, budget, true, true, false);
     assert(partial > base);
     uint64_t last = partial;
     for (int i = 0; i < 24; i++) {
         o2n_live_fg_present(&f, true, true);
-        uint64_t fg = o2n_live_fg_reserve(&f, budget, true, true, false, 0);
+        uint64_t fg = o2n_live_fg_reserve(&f, budget, true, true, false);
         assert(fg > last && fg <= base + budget / 16);
         last = fg;
     }
     for (int i = 0; i < 64; i++) {
         o2n_live_fg_present(&f, false, false);
-        uint64_t fg = o2n_live_fg_reserve(&f, budget, true, true, false, 0);
+        uint64_t fg = o2n_live_fg_reserve(&f, budget, true, true, false);
         assert(fg <= last && fg >= base);
         last = fg;
     }
     assert(last == base);
     o2n_live_fg_gpu(&f, UINT32_MAX);
-    assert(o2n_live_fg_reserve(&f, budget, true, true, false, 0) == budget / 4);
+    assert(o2n_live_fg_reserve(&f, budget, true, true, false) == budget / 4);
     assert(o2n_live_reserve(33333, UINT64_MAX, UINT64_MAX) == 33333 / 4);
     assert(o2n_live_normalize(12000 + o2n_live_reserve(16666, 1500, 4000), 60, 100) == 16000000);
 }
 
-static void fg_recovery(void)
+static void fg_load(void)
 {
     O2nLiveSize l;
     o2n_live_init(&l, 1280, 720, 960, 540, 32, 18);
-    O2nLiveFg f = {.bypassed = true};
-    const uint64_t budget = 33333u, gpu = 29900u, cost = 4200u;
+    O2nLiveFg f = {.gpu_us = 4200};
+    const uint64_t budget = 33333u, gpu = 29900u;
     for (uint64_t i = 1; i <= O2N_LIVE_OVER_N; i++) {
-        uint64_t reserve = o2n_live_fg_reserve(&f, budget, true, true, false, cost);
+        uint64_t reserve = o2n_live_fg_reserve(&f, budget, true, true, false);
         uint64_t load = o2n_live_normalize(gpu + reserve, 30, 100);
         assert(o2n_live_note(&l, load, o2n_live_normalize(budget, 30, 100), i, i + 1u) ==
                (i == O2N_LIVE_OVER_N));
@@ -141,7 +138,8 @@ static void fg_recovery(void)
     assert(l.at > 0 && l.at < l.steps);
     l.at = l.steps;
     assert(o2n_live_size(&l) == (960u | (uint64_t)540u << 32));
-    assert(!o2n_live_fg_reserve(&f, budget, true, true, false, 0));
+    f.bypassed = true;
+    assert(!o2n_live_fg_reserve(&f, budget, true, true, false));
 }
 
 static void extremes(void)
@@ -185,7 +183,7 @@ int main(void)
     calibration();
     overload();
     fg_budget();
-    fg_recovery();
+    fg_load();
     extremes();
     config();
     return 0;

@@ -20,8 +20,8 @@
  * stays up 3 refreshes once). A present of
  * interval k <= step gets no frames made (o2n_fgs_k): it is shown as it
  * is. With frame_generation_target = auto each present has the step of its
- * interval (o2n_fgs_step_auto): the interval-2 admission policy below,
- * and 30 for a game at 20 or 15.
+ * interval (o2n_fgs_step_auto): 60 for a game at 30, 30 for one at 20 or
+ * 15.
  *
  * Target 45 selects three of every four refreshes, with holds cycling
  * 1, 1, 2. Its phase is carried across presents, even at interval 4.
@@ -53,10 +53,16 @@ uint32_t o2n_fgs_k(int32_t interval, uint32_t step);
    matters. A step of 0 counts as 1. */
 uint32_t o2n_fgs_slots(uint32_t r0, uint32_t k, uint32_t step);
 
-/* After warm-up, start at phase 1 so interval 4 includes the real endpoint.
-   A phase is the next refresh modulo 4, with phase 3 already covered by
+/* Immediate mode shows the new original in slot k-1, delay shows the
+   previous original in slot 0. Align the two-refresh hold so it covers a
+   generated slot, not an original, at steady intervals 2 and 4. */
+static inline uint32_t o2n_fgs_start45(bool delay)
+{
+    return delay ? 0u : 1u;
+}
+
+/* Phase is the next refresh modulo 4. Phase 3 is already covered by
    the picture at phase 2. Holds are indexed by slot; omitted slots are 0. */
-#define O2N_FGS_45_START 1u
 uint32_t o2n_fgs_plan45(uint32_t *phase, uint32_t k, uint8_t holds[O2N_FGS_K_MAX]);
 
 /* Advance a modelled flip when the image for its successor became available
@@ -108,39 +114,3 @@ uint32_t o2n_fgs_ahead(uint32_t slots, uint32_t k);
    the images still to be copied are at most those generated ahead for one
    present (o2n_fgs_ahead): two at k = 4. */
 #define O2N_FGS_IMAGES 2u
-
-typedef enum {
-    O2N_FGS_DEFAULT,
-    O2N_FGS_60,
-    O2N_FGS_45,
-    O2N_FGS_BYPASS,
-} O2nFgTier;
-
-#define O2N_FGS_BUDGET_US 33333u
-#define O2N_FGS_GUARD_US 2000u
-#define O2N_FGS_HEALTHY_FRAMES 12u
-#define O2N_FGS_GRACE_PAIRS 2u
-
-typedef struct {
-    O2nFgTier tier;
-    uint32_t generation;
-    uint32_t push_us, generate_us;
-    uint32_t gpu_us; /* native GPU time, 1/4 EWMA */
-    uint32_t pair, miss_pair;
-    uint8_t healthy, healthy60;
-    uint8_t over_native, over_fg;
-    uint8_t grace, eligible_pairs;
-} O2nFgAdmission;
-
-/* Sample an actual game present once, in order. A lost or unreliable sample
-   is zero. The generation was captured when the present reached admission. */
-void o2n_fgs_sample(O2nFgAdmission *a, O2nFgTier requested, bool automatic,
-                    uint32_t generation, uint32_t gpu_us);
-void o2n_fgs_cost(O2nFgAdmission *a, uint32_t push_us, uint32_t generate_us);
-uint32_t o2n_fgs_cost_us(const O2nFgAdmission *a, O2nFgTier tier);
-void o2n_fgs_grace(O2nFgAdmission *a);
-uint32_t o2n_fgs_pair(O2nFgAdmission *a);
-/* Whether native completion or the measured FG work alone missed the due
-   refresh, with no charge for the wait between native completion and FG. */
-bool o2n_fgs_gpu_miss(uint64_t due, uint64_t sent, uint64_t game, uint64_t start, uint64_t done);
-void o2n_fgs_first_miss(O2nFgAdmission *a, uint32_t pair);

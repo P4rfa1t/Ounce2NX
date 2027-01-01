@@ -28,6 +28,28 @@ The phase continues between game presents. The player's settings can override
 the profile default. It also supports `frame_generation_delay` and
 `frame_generation_pace`.
 
+Fixed `60` uses the game's present interval, as in upstream v0.1.8, in
+both Performance and Quality. At interval 2 the normal path schedules one
+intermediate picture and one game picture after warm-up, even if the game
+runs below 30 FPS. It does not force 60 distinct pictures per second. GPU
+budget estimates and missed refreshes do not disable it. Loading pauses,
+UI exclusions, history resets, optional pacing and error handling still
+apply. A slow GPU can reduce native throughput or increase latency. Counts
+in the log do not measure panel flips.
+
+`30` leaves interval 2 alone and selects every other refresh at intervals
+3 and 4. `auto` targets 60 at interval 2 and 30 at intervals 3 and 4, not
+an intermediate 45 based on GPU load. Interval-1 fill still uses timing
+feedback. Check `presents with generated frames` and the counts of generated
+and original pictures in the frame pacing log.
+
+`45` is a separate extension. With fixed cadence, immediate mode keeps the
+current original at the end of each steady interval 2 or 4; delay mode keeps
+the previous original at the beginning instead. At interval 3 the four-refresh
+cycle crosses input boundaries: nine pictures in twelve refreshes, not all
+four original slots. Holds alternate between 16.67 and 33.33 ms on a 60 Hz
+screen, not a uniform 22.22 ms.
+
 ## GPU replay and block reuse
 
 - `gpu_block_reuse = on|off` lets the runtime retain pitch mappings of

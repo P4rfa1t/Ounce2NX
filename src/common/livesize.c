@@ -35,16 +35,13 @@ void o2n_live_fg_present(O2nLiveFg *f, bool repeated, bool gpu_late)
 }
 
 uint64_t o2n_live_fg_reserve(const O2nLiveFg *f, uint64_t budget_us, bool enabled,
-                             bool active, bool paused, uint64_t recovery_us)
+                             bool active, bool paused)
 {
-    if (!enabled || !active || paused) {
+    if (!enabled || !active || paused || f->bypassed) {
         return 0;
     }
     uint64_t feedback = scale(budget_us / 16, f->late_q10, 1024);
     uint64_t reserve = f->gpu_us + feedback;
-    if (f->bypassed) {
-        reserve = recovery_us && f->gpu_us > recovery_us ? f->gpu_us : recovery_us;
-    }
     return reserve < budget_us / 4 ? reserve : budget_us / 4;
 }
 
@@ -54,16 +51,6 @@ uint64_t o2n_live_reserve(uint64_t budget_us, uint64_t rest_us, uint64_t fg_us)
     uint64_t reserve = rest_us > fg_us ? rest_us : fg_us;
     return reserve < budget_us / 4 ? reserve : budget_us / 4;
 }
-
-#ifdef __SWITCH__
-/* Switch initializes one controller before publishing g_live_on. */
-static uint64_t g_live_floor;
-
-uint64_t o2n_live_runtime_floor(void)
-{
-    return g_live_floor;
-}
-#endif
 
 void o2n_live_init(O2nLiveSize *l, uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh,
                    uint32_t sw, uint32_t sh)
@@ -78,9 +65,6 @@ void o2n_live_init(O2nLiveSize *l, uint32_t rw, uint32_t rh, uint32_t fw, uint32
         (rw - fw) / sw == (rh - fh) / sh) {
         l->steps = (rw - fw) / sw;
     }
-#ifdef __SWITCH__
-    g_live_floor = l->steps ? fw | (uint64_t)fh << 32 : 0;
-#endif
 }
 
 uint64_t o2n_live_size(const O2nLiveSize *l)

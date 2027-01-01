@@ -83,7 +83,7 @@ typedef struct {
 void o2n_live_fg_gpu(O2nLiveFg *f, uint32_t us);
 void o2n_live_fg_present(O2nLiveFg *f, bool repeated, bool gpu_late);
 uint64_t o2n_live_fg_reserve(const O2nLiveFg *f, uint64_t budget_us, bool enabled,
-                             bool active, bool paused, uint64_t recovery_us);
+                             bool active, bool paused);
 uint64_t o2n_live_reserve(uint64_t budget_us, uint64_t rest_us, uint64_t fg_us);
 
 typedef struct {
@@ -115,12 +115,6 @@ void o2n_live_init(O2nLiveSize *l, uint32_t rw, uint32_t rh, uint32_t fw, uint32
 /* The scene size now: width in the low 32 bits, height in the high. */
 uint64_t o2n_live_size(const O2nLiveSize *l);
 
-#ifdef __SWITCH__
-/* The floor of the runtime's live controller, set at boot with its size. */
-uint64_t o2n_live_runtime_floor(void);
-/* Whether admission is bypassing FG while live resolution keeps its reserve. */
-bool o2n_fg_bypass_recovery(void);
-#endif
 /* A present. ns: the scene GPU time figure (0: none yet); budget_ns: the
    figure of a frame that fills its budget; of: the present it timed; hold:
    the first present that can show a frame made at a size changed now.

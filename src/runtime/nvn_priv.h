@@ -1,7 +1,5 @@
 #pragma once
 
-#include "o2n/fgsched.h"
-
 /*
  * The NVN layer's shared state: nvn.c (entry points, on game threads) and
  * nvn_dk.c (deko3d, on the graphics service thread).
@@ -2424,11 +2422,6 @@ int32_t o2n_fg_fill(int32_t interval);
 bool o2n_fg_makes(int32_t interval);
 void o2n_fg_made(int32_t interval, bool made);
 bool o2n_fg_auto(void);
-O2nFgTier o2n_fg_admit(bool eligible);
-void o2n_fg_admission_poll(void);
-uint32_t o2n_fg_admission_generation(void);
-void o2n_fg_native_sample(uint32_t generation, uint32_t gpu_us);
-void o2n_fg_latch(O2nFgTier tier);
 uint32_t o2n_fg_plan(uint32_t k);
 bool o2n_fg_push(DkCmdBuf cb, DkFence *ready, const DkImageView *src, const DkImageRect *sr,
                  DkFence *copied, uint32_t ui, const NvnTexHost *win, uint32_t k);
